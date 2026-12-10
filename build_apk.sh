@@ -14,7 +14,7 @@ JAVAC=${JAVAC:-javac}
 JAR=${JAR:-jar}
 OUT=build/apk
 ABIS=${ABI:-"arm64-v8a armeabi-v7a"}
-API=29
+API=${API:-31}
 DEBUG=${DEBUG:-0}
 
 for arg in "$@"; do

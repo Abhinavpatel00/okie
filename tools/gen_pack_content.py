@@ -1,0 +1,398 @@
+"""Data-driven Storybook SVG generators for 17 seasons, 52 characters, 104 accessories, and living-world props."""
+
+INK = "#261C38"
+
+
+def _lin(gid, c1, c2, c3=None):
+    if c3 is None:
+        return f'<linearGradient id="{gid}" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="{c1}"/><stop offset="100%" stop-color="{c2}"/></linearGradient>'
+    return f'<linearGradient id="{gid}" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="{c1}"/><stop offset="50%" stop-color="{c2}"/><stop offset="100%" stop-color="{c3}"/></linearGradient>'
+
+
+def _rad(gid, c1, c2, c3):
+    return f'<radialGradient id="{gid}" cx="38%" cy="34%" r="65%"><stop offset="0%" stop-color="{c1}"/><stop offset="62%" stop-color="{c2}"/><stop offset="100%" stop-color="{c3}"/></radialGradient>'
+
+
+def build_extra_platforms(svg_to_pil):
+    sprites = {}
+
+    def make_plat(gid, t1, t2, t3, b1, b2, trim=""):
+        im = svg_to_pil(
+            f"""<defs>{_lin(gid+"b", b1, b2)}{_lin(gid+"t", t1, t2, t3)}</defs>
+            <ellipse cx="84" cy="45" rx="68" ry="9" fill="{INK}" opacity="0.16"/>
+            <path d="M16 17 Q84 12 152 17 C156 29, 142 41, 120 43 C96 46, 70 46, 48 43 C26 40, 12 29, 16 17 Z" fill="url(#{gid}b)" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M10 15 C12 7, 28 5, 48 6 C72 4, 98 4, 122 6 C142 6, 156 9, 158 16 C158 22, 147 26, 134 24 C122 28, 108 26, 94 23 C80 28, 64 27, 50 23 C36 27, 20 26, 10 15 Z" fill="url(#{gid}t)" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M22 10 Q84 7 146 10" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" opacity="0.45"/>
+            {trim}""",
+            168, 58,
+        )
+        return (im, 0.5, 0.22)
+
+    # Rainy Petrichor Valley (water-puddle & lilypad tiles)
+    sprites["plat_rainy_a"] = make_plat("rnA", "#8FE8D4", "#47C4A8", "#238F77", "#3D5C63", "#263B42",
+        '<ellipse cx="84" cy="14" rx="28" ry="5" fill="#BDF7FF" opacity="0.75"/>'
+        '<ellipse cx="84" cy="14" rx="18" ry="3" fill="none" stroke="#FFFFFF" stroke-width="1.6" opacity="0.8"/>')
+    sprites["plat_rainy_b"] = make_plat("rnB", "#7BE089", "#42B568", "#228546", "#3E5A4F", "#253831",
+        '<circle cx="42" cy="13" r="5" fill="#FF94C2"/><circle cx="42" cy="13" r="2" fill="#FFE680"/>'
+        '<ellipse cx="118" cy="14" rx="14" ry="4" fill="#9AF2FF" opacity="0.7"/>')
+
+    # Sunflower Meadow (100% plant-based)
+    sprites["plat_sunflower_a"] = make_plat("sfA", "#9EE874", "#5EC452", "#35943B", "#785842", "#4F3728",
+        '<circle cx="40" cy="14" r="6" fill="#FFD13B"/><circle cx="40" cy="14" r="2.8" fill="#6E4427"/>'
+        '<circle cx="128" cy="14" r="6" fill="#FFD13B"/><circle cx="128" cy="14" r="2.8" fill="#6E4427"/>')
+    sprites["plat_sunflower_b"] = make_plat("sfB", "#FFE47A", "#F2B63D", "#C4821D", "#785842", "#4F3728",
+        '<circle cx="84" cy="13" r="5" fill="#FFF7C2"/><circle cx="84" cy="13" r="2.2" fill="#6E4427"/>')
+
+    # Bamboo Mist
+    sprites["plat_bamboo_a"] = make_plat("bmA", "#9CE6A8", "#50BF73", "#2B8F53", "#567048", "#35472C",
+        '<line x1="36" y1="12" x2="36" y2="38" stroke="#2D5E38" stroke-width="2"/><line x1="132" y1="12" x2="132" y2="38" stroke="#2D5E38" stroke-width="2"/>')
+    sprites["plat_bamboo_b"] = make_plat("bmB", "#B5ED9A", "#68C962", "#389643", "#4F6B43", "#314229",
+        '<ellipse cx="64" cy="14" rx="7" ry="3" fill="#E2FFC4"/><ellipse cx="104" cy="14" rx="7" ry="3" fill="#E2FFC4"/>')
+
+    # Lavender Provence
+    sprites["plat_lav_a"] = make_plat("lvA", "#D9B8FF", "#A878F0", "#764AC2", "#756578", "#4D4152",
+        '<circle cx="38" cy="13" r="4" fill="#F2E0FF"/><circle cx="48" cy="15" r="3" fill="#F2E0FF"/>'
+        '<circle cx="124" cy="13" r="4" fill="#F2E0FF"/>')
+    sprites["plat_lav_b"] = make_plat("lvB", "#E6C7FF", "#BA8CF7", "#8559CC", "#806F82", "#564959",
+        '<ellipse cx="84" cy="13" rx="16" ry="3.5" fill="#F7EBFF" opacity="0.7"/>')
+
+    # Coral Sea-Glass (no shells/animal parts)
+    sprites["plat_coral_a"] = make_plat("crA", "#8CF2E8", "#3ECAC4", "#1E9496", "#426378", "#283E4F",
+        '<circle cx="44" cy="14" r="4.5" fill="#FF8FA3"/><circle cx="124" cy="14" r="4.5" fill="#FFD166"/>')
+    sprites["plat_coral_b"] = make_plat("crB", "#FFB0C4", "#F27496", "#C4476D", "#426378", "#283E4F",
+        '<polygon points="84,8 89,14 84,20 79,14" fill="#9CF7FF"/>')
+
+    # Lantern Market
+    sprites["plat_lantern_a"] = make_plat("ltA", "#FF9A76", "#E85D4A", "#B0322A", "#5E383B", "#3B2226",
+        '<circle cx="36" cy="15" r="4.5" fill="#FFE680"/><circle cx="132" cy="15" r="4.5" fill="#FFE680"/>')
+    sprites["plat_lantern_b"] = make_plat("ltB", "#FFD37A", "#EB963B", "#BA5E1E", "#5E383B", "#3B2226",
+        '<rect x="68" y="12" width="32" height="5" rx="2.5" fill="#FFF3B0"/>')
+
+    # Crystal Cavern
+    sprites["plat_cavern_a"] = make_plat("cvA", "#92E6FF", "#50A8E8", "#2B6BB8", "#3D325E", "#231C3B",
+        '<polygon points="44,7 49,15 44,21 39,15" fill="#D8F8FF"/><polygon points="124,7 129,15 124,21 119,15" fill="#D8F8FF"/>')
+    sprites["plat_cavern_b"] = make_plat("cvB", "#D1A3FF", "#965EEB", "#6232B5", "#3D325E", "#231C3B",
+        '<polygon points="84,7 90,14 84,21 78,14" fill="#9CF7FF"/>')
+
+    # Candy Cloudland
+    sprites["plat_candy_a"] = make_plat("cdA", "#FFE0EE", "#FF9EC7", "#E6679C", "#D69E73", "#A66E49",
+        '<circle cx="48" cy="14" r="3" fill="#FFF59E"/><circle cx="84" cy="13" r="3" fill="#9CF7FF"/><circle cx="120" cy="14" r="3" fill="#B2FF9E"/>')
+    sprites["plat_candy_b"] = make_plat("cdB", "#D9F7FF", "#94DEFF", "#55B3EB", "#D69E73", "#A66E49",
+        '<ellipse cx="84" cy="13" rx="22" ry="4" fill="#FFFFFF" opacity="0.75"/>')
+
+    # Volcanic Ember
+    sprites["plat_ember_a"] = make_plat("emA", "#FFB070", "#E86635", "#AD3618", "#473438", "#291D21",
+        '<circle cx="48" cy="15" r="3.5" fill="#FFF08A"/><circle cx="120" cy="15" r="3.5" fill="#FFF08A"/>')
+    sprites["plat_ember_b"] = make_plat("emB", "#FF8566", "#D94336", "#992121", "#473438", "#291D21",
+        '<ellipse cx="84" cy="14" rx="18" ry="3.5" fill="#FFD166" opacity="0.7"/>')
+
+    # Starlight Shrine
+    sprites["plat_shrine_a"] = make_plat("shA", "#C4D6FF", "#7D9CF0", "#4A62BF", "#3B3759", "#221F38",
+        '<polygon points="84,8 87,13 92,14 87,15 84,20 81,15 76,14 81,13" fill="#FFF7B2"/>')
+    sprites["plat_shrine_b"] = make_plat("shB", "#FFCCE0", "#E08BB0", "#AD547E", "#3B3759", "#221F38",
+        '<circle cx="42" cy="14" r="3.5" fill="#FFF5C2"/><circle cx="126" cy="14" r="3.5" fill="#FFF5C2"/>')
+
+    # Living-world special tiles & pickups
+    sprites["plat_bud_closed"] = make_plat("bdC", "#8CE68C", "#4FB85F", "#2D8542", "#6E5242", "#4A3429",
+        f'<circle cx="84" cy="10" r="8" fill="#FF8AB8" stroke="{INK}" stroke-width="2"/>')
+    sprites["plat_bud_open"] = make_plat("bdO", "#FFE0EE", "#FF9EC7", "#E05D96", "#6E5242", "#4A3429",
+        f'<circle cx="66" cy="10" r="7" fill="#FFB3D1"/><circle cx="102" cy="10" r="7" fill="#FFB3D1"/><circle cx="84" cy="8" r="6" fill="#FFE66D"/>')
+    sprites["plat_rainbow"] = make_plat("rbW", "#FF9EBA", "#FFE47A", "#8CE8FF", "#B59EFF", "#7E6CE0",
+        '<path d="M22 12 Q84 8 146 12" fill="none" stroke="#FFFFFF" stroke-width="3" opacity="0.8"/>')
+
+    sprites["bird_cage"] = (
+        svg_to_pil(
+            f"""<path d="M28 4 L28 11" stroke="{INK}" stroke-width="2.6" stroke-linecap="round"/>
+            <path d="M12 28 C12 14, 44 14, 44 28 L44 50 L12 50 Z" fill="#D9F4FF" fill-opacity="0.35" stroke="#D9A145" stroke-width="2.8" stroke-linejoin="round"/>
+            <line x1="21" y1="18" x2="21" y2="50" stroke="#D9A145" stroke-width="2"/>
+            <line x1="35" y1="18" x2="35" y2="50" stroke="#D9A145" stroke-width="2"/>
+            <circle cx="28" cy="37" r="8" fill="#70D6FF" stroke="{INK}" stroke-width="2"/>
+            <polygon points="35,36 41,38 35,40" fill="#FFB703" stroke="{INK}" stroke-width="1.4"/>
+            <circle cx="31" cy="35" r="1.6" fill="{INK}"/>
+            <rect x="10" y="48" width="36" height="6" rx="3" fill="#B57B2B" stroke="{INK}" stroke-width="2.2"/>""",
+            56, 58,
+        ),
+        0.5, 0.5,
+    )
+    sprites["songbird"] = (
+        svg_to_pil(
+            f"""<ellipse cx="24" cy="24" rx="12" ry="10" fill="#70D6FF" stroke="{INK}" stroke-width="2.4"/>
+            <path d="M14 20 C6 10, 18 8, 22 18" fill="#A6E8FF" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <polygon points="35,22 43,24 35,27" fill="#FFB703" stroke="{INK}" stroke-width="1.8"/>
+            <circle cx="30" cy="21" r="2" fill="{INK}"/>
+            <path d="M12 26 L4 22 L8 30 Z" fill="#4BAEE0" stroke="{INK}" stroke-width="1.8"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["pickup_umbrella"] = (
+        svg_to_pil(
+            f"""<path d="M8 28 C10 10, 42 10, 44 28 Q35 23 26 28 Q17 23 8 28 Z" fill="#5ED684" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M26 26 L26 42 C26 46, 20 46, 20 42" fill="none" stroke="{INK}" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M26 12 L26 26" stroke="#A6F7BD" stroke-width="2" stroke-linecap="round"/>""",
+            52, 52,
+        ),
+        0.5, 0.5,
+    )
+    sprites["umbrella_open"] = (
+        svg_to_pil(
+            f"""<path d="M6 34 C10 8, 62 8, 66 34 Q51 27 36 34 Q21 27 6 34 Z" fill="#5ED684" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M36 32 L36 46" stroke="{INK}" stroke-width="2.8" stroke-linecap="round"/>
+            <path d="M24 16 Q36 12 48 16" fill="none" stroke="#C4FFD6" stroke-width="2.2" stroke-linecap="round"/>""",
+            72, 50,
+        ),
+        0.5, 0.85,
+    )
+    sprites["pickup_clover"] = (
+        svg_to_pil(
+            f"""<circle cx="19" cy="19" r="9" fill="#63DB7D" stroke="{INK}" stroke-width="2.2"/>
+            <circle cx="33" cy="19" r="9" fill="#63DB7D" stroke="{INK}" stroke-width="2.2"/>
+            <circle cx="19" cy="31" r="9" fill="#4EC468" stroke="{INK}" stroke-width="2.2"/>
+            <circle cx="33" cy="31" r="9" fill="#4EC468" stroke="{INK}" stroke-width="2.2"/>
+            <path d="M26 32 L26 46" stroke="{INK}" stroke-width="2.8" stroke-linecap="round"/>""",
+            52, 52,
+        ),
+        0.5, 0.5,
+    )
+    sprites["pickup_note"] = (
+        svg_to_pil(
+            f"""<path d="M22 36 L22 12 L40 8 L40 32" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M22 14 L40 10" stroke="#FFE066" stroke-width="3.5" stroke-linecap="round"/>
+            <ellipse cx="17" cy="37" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="35" cy="33" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>""",
+            52, 52,
+        ),
+        0.5, 0.5,
+    )
+    return sprites
+
+
+# 52 Distinct Cute Characters (0..51) — 100% plant/fruit/crystal/celestial/cat/critter friendly, ZERO honey!
+# (name, c1, c2, c3, kind, accent)
+CHAR_SPECS = [
+    # 0..7 Mochi & Sprouts
+    ("SPROUT",    "#FFFDF5", "#FFF3D6", "#E8D0A8", "mochi", "#7BE079"),
+    ("ROSE",      "#FFF2F7", "#FFB8D4", "#E37BA5", "mochi", "#FF85B3"),
+    ("MINT",      "#F0FFF8", "#9BF0CB", "#50BF94", "mochi", "#73E6A8"),
+    ("MATCHA",    "#F4FFE8", "#BCE88E", "#7CB84B", "mochi", "#5E9E35"),
+    ("PEACH",     "#FFF5EE", "#FFC29E", "#EB8A5B", "mochi", "#FF9A76"),
+    ("BLUEBERRY", "#EEF5FF", "#9AC0FF", "#5482E0", "mochi", "#78A6FF"),
+    ("LAVENDER",  "#F7F0FF", "#D2B2FF", "#986CE0", "mochi", "#BA8CFF"),
+    ("COCOA",     "#FCEEE6", "#C48D6E", "#87533A", "mochi", "#A66D50"),
+    # 8..15 Cozy Cats!
+    ("CALICO",    "#FFFDF8", "#F7E6C8", "#D9B88C", "cat",   "#F08A4B"),
+    ("TUXEDO",    "#5A586E", "#38364A", "#222030", "cat",   "#FFFFFF"),
+    ("SAKURACAT", "#FFF2F7", "#FFC2DA", "#E683AC", "cat",   "#FF6B9E"),
+    ("ASTROCAT",  "#D9F0FF", "#7AA8F2", "#4768C4", "cat",   "#FFE66D"),
+    ("GINGERCAT", "#FFF2DC", "#FFB96B", "#D97B29", "cat",   "#FFE0A3"),
+    ("SIAMESE",   "#FFF7E8", "#EBD5B3", "#BD9A72", "cat",   "#6E5042"),
+    ("MINTCAT",   "#ECFFF8", "#9AEBC8", "#4BB88C", "cat",   "#FFFFFF"),
+    ("CLOUDCAT",  "#FFFFFF", "#EBF4FF", "#C4D9F2", "cat",   "#FFD1E0"),
+    # 16..23 Woodland Critters
+    ("BUNNY",     "#FFFFFF", "#E0F2FF", "#A8D0F0", "bunny", "#FFB8D2"),
+    ("ACORN",     "#FFE4BA", "#E0A56C", "#B06D3B", "acorn", "#7D492D"),
+    ("REDPANDA",  "#FFE6D1", "#E87A48", "#AD4521", "cat",   "#5C3024"),
+    ("HEDGEHOG",  "#FFF3E0", "#D9B08C", "#9E704D", "round", "#785038"),
+    ("FROG",      "#E8FFE6", "#8CE67E", "#48AD44", "frog",  "#B8FF9E"),
+    ("TURTLE",    "#E6FFF0", "#7ED99A", "#3E9960", "cap",   "#5E8C54"),
+    ("OWL",       "#F7EFE6", "#C9A88C", "#8C684E", "bird",  "#FFE0A3"),
+    ("CHIPMUNK",  "#FFEBD6", "#D99559", "#9C5B2B", "cat",   "#6E3B1D"),
+    # 24..31 Spirits & Mythic
+    ("KITSUNE",   "#FFF8EE", "#FFD2A6", "#EB9259", "fox",   "#FF5978"),
+    ("STARSLIME", "#B3F6FF", "#6B9DFF", "#5348C7", "slime", "#FFF7B2"),
+    ("CLOUDPUFF", "#FFFFFF", "#EEF7FF", "#C9E2FA", "cloud", "#FFD1E6"),
+    ("RAINDROP",  "#E6FCFF", "#80E2FF", "#35A7EB", "drop",  "#FFFFFF"),
+    ("EMBERFOX",  "#FFF0D9", "#FF8C42", "#CC3B24", "fox",   "#FFE66D"),
+    ("MOONBUNNY", "#F5F0FF", "#C8B8FA", "#8670D6", "bunny", "#FFE680"),
+    ("CRYSTAL",   "#E8FCFF", "#9AE6FF", "#509CE0", "gem",   "#FFFFFF"),
+    ("LANTERN",   "#FFF3D1", "#FF9A52", "#CC4B28", "round", "#FFE875"),
+    # 32..37 Ocean & Sky
+    ("PENGUIN",   "#525E78", "#343D54", "#1E2436", "bird",  "#FFFFFF"),
+    ("AXOLOTL",   "#FFF0F6", "#FFB3D1", "#E376A3", "axo",   "#FF5C96"),
+    ("PUFFIN",    "#4A4E69", "#2E3247", "#1B1E2E", "bird",  "#FF8A47"),
+    ("STARFISH",  "#FFE8D6", "#FF9E7D", "#D95D48", "star",  "#FFE699"),
+    ("FIREFLY",   "#F0FFD6", "#B5F26B", "#6BB832", "round", "#FFF78A"),
+    ("SEAGLASS",  "#E6FFF9", "#7CF2D8", "#35B8A0", "gem",   "#FFFFFF"),
+    # 38..45 Cozy Vegan Sweets
+    ("SHORTCAKE", "#FFF9F2", "#FFE0EB", "#F0A8C2", "cake",  "#FF5478"),
+    ("BOBA",      "#FFF5E6", "#E3B88C", "#B58254", "cup",   "#4A3228"),
+    ("MELONPAN",  "#FFF7D6", "#F7CA6B", "#CC8F2E", "round", "#FFE89E"),
+    ("TAIYAKI",   "#FFE8C2", "#E39B4B", "#AD6321", "round", "#FFF0D6"),
+    ("MACARON",   "#FFE6F2", "#FF9EC9", "#D9669B", "cake",  "#FFF7FB"),
+    ("DUMPLING",  "#FFFFFF", "#FFF0D9", "#E8CFA8", "round", "#FFE2BA"),
+    ("ONIGIRI",   "#FFFFFF", "#F2F5FA", "#D5DCE8", "tri",   "#2B382C"),
+    ("MATCHAROLL","#EBFFE0", "#9EE079", "#5AA83E", "round", "#FFFFFF"),
+    # 46..51 Cozy Birds & Celestial
+    ("ROBIN",     "#E8D8CC", "#B88C72", "#7D5642", "bird",  "#FF704D"),
+    ("BLUEJAY",   "#E0F0FF", "#6BA8F2", "#3568B8", "bird",  "#FFFFFF"),
+    ("CANARY",    "#FFFBE0", "#FFE45E", "#E0B224", "bird",  "#FFFDF0"),
+    ("DUCKLING",  "#FFFCE0", "#FFE666", "#E6B422", "bird",  "#FF9233"),
+    ("COMETCAT",  "#E6E8FF", "#8C98F2", "#4B52B8", "cat",   "#FFE66D"),
+    ("SUNSPIRIT", "#FFFBE6", "#FFD152", "#EB8A24", "star",  "#FFF8C9"),
+]
+
+
+def build_52_characters(svg_to_pil):
+    sprites = {}
+    for idx, (name, c1, c2, c3, kind, acc) in enumerate(CHAR_SPECS):
+        gid = f"ch{idx}"
+        extra = ""
+        if kind == "cat":
+            extra = (
+                f'<polygon points="14,34 14,10 31,22" fill="{c2}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/>'
+                f'<polygon points="58,34 58,10 41,22" fill="{c2}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/>'
+                f'<polygon points="18,28 18,16 27,22" fill="{acc}" opacity="0.75"/>'
+                f'<polygon points="54,28 54,16 45,22" fill="{acc}" opacity="0.75"/>'
+            )
+        elif kind == "bunny":
+            extra = (
+                f'<ellipse cx="25" cy="18" rx="6" ry="15" transform="rotate(-10 25 18)" fill="{c2}" stroke="{INK}" stroke-width="2.5"/>'
+                f'<ellipse cx="25" cy="19" rx="3" ry="9" transform="rotate(-10 25 19)" fill="{acc}"/>'
+                f'<ellipse cx="47" cy="18" rx="6" ry="15" transform="rotate(10 47 18)" fill="{c2}" stroke="{INK}" stroke-width="2.5"/>'
+                f'<ellipse cx="47" cy="19" rx="3" ry="9" transform="rotate(10 47 19)" fill="{acc}"/>'
+            )
+        elif kind == "fox":
+            extra = (
+                f'<polygon points="14,32 13,9 30,22" fill="{c2}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/>'
+                f'<polygon points="58,32 59,9 42,22" fill="{c2}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/>'
+            )
+        elif kind == "frog":
+            extra = (
+                f'<circle cx="23" cy="20" r="8" fill="{c2}" stroke="{INK}" stroke-width="2.4"/>'
+                f'<circle cx="49" cy="20" r="8" fill="{c2}" stroke="{INK}" stroke-width="2.4"/>'
+            )
+        elif kind == "axo":
+            extra = (
+                f'<path d="M12 30 L4 22 M11 36 L3 36 M12 42 L5 48" stroke="{acc}" stroke-width="4" stroke-linecap="round"/>'
+                f'<path d="M60 30 L68 22 M61 36 L69 36 M60 42 L67 48" stroke="{acc}" stroke-width="4" stroke-linecap="round"/>'
+            )
+        elif kind == "bird":
+            extra = (
+                f'<path d="M12 40 C4 34, 6 24, 14 28" fill="{c3}" stroke="{INK}" stroke-width="2.2"/>'
+                f'<path d="M60 40 C68 34, 66 24, 58 28" fill="{c3}" stroke="{INK}" stroke-width="2.2"/>'
+            )
+        elif kind == "acorn":
+            extra = (
+                f'<path d="M12 32 C14 16, 58 16, 60 32 C52 28, 20 28, 12 32 Z" fill="{acc}" stroke="{INK}" stroke-width="2.5"/>'
+                f'<path d="M36 17 L38 9" stroke="{INK}" stroke-width="3" stroke-linecap="round"/>'
+            )
+        elif kind == "cake":
+            extra = (
+                f'<path d="M14 28 Q36 36 58 28" fill="none" stroke="{acc}" stroke-width="5" stroke-linecap="round"/>'
+                f'<circle cx="36" cy="14" r="5" fill="{acc}" stroke="{INK}" stroke-width="2"/>'
+            )
+        elif kind == "cup":
+            extra = (
+                f'<rect x="33" y="6" width="6" height="14" rx="2" fill="{acc}" stroke="{INK}" stroke-width="2"/>'
+                f'<ellipse cx="36" cy="21" rx="24" ry="6" fill="#FFFDF8" stroke="{INK}" stroke-width="2.2"/>'
+            )
+
+        body = f'<ellipse cx="36" cy="41" rx="24" ry="21" fill="url(#{gid})" stroke="{INK}" stroke-width="2.8"/>'
+        if kind == "drop":
+            body = f'<path d="M36 10 C45 24, 58 34, 58 46 C58 57, 48 63, 36 63 C24 63, 14 57, 14 46 C14 34, 27 24, 36 10 Z" fill="url(#{gid})" stroke="{INK}" stroke-width="2.8"/>'
+        elif kind == "slime":
+            body = f'<path d="M12 45 C12 24, 24 14, 36 14 C48 14, 60 24, 60 45 C60 58, 50 63, 36 63 C22 63, 12 58, 12 45 Z" fill="url(#{gid})" stroke="{INK}" stroke-width="2.8"/>'
+        elif kind == "tri":
+            body = f'<path d="M36 14 C48 14, 60 44, 58 56 C56 62, 16 62, 14 56 C12 44, 24 14, 36 14 Z" fill="url(#{gid})" stroke="{INK}" stroke-width="2.8"/><rect x="26" y="50" width="20" height="12" rx="3" fill="{acc}"/>'
+
+        svg = (
+            f'<defs>{_rad(gid, c1, c2, c3)}</defs>'
+            f'{extra if kind in ("cat","bunny","fox","frog","axo","bird","cup") else ""}'
+            f'{body}'
+            f'{extra if kind in ("acorn","cake") else ""}'
+            f'<ellipse cx="28" cy="29" rx="6" ry="3.5" transform="rotate(-20 28 29)" fill="#FFFFFF" opacity="0.6"/>'
+        )
+        sprites[f"char_{idx:02d}"] = (svg_to_pil(svg, 72, 72), 0.5, 0.5)
+    return sprites
+
+
+# 104 Self-Contained SVG Accessories across 4 slots:
+# 28 Head (0..27), 24 Face (28..51), 26 Neck (52..77), 26 Back (78..103)
+HEAD_PALETTES = [
+    ("#6F52BA", "#FFD166"), ("#FF94B8", "#FFE066"), ("#FF758F", "#FFE5EC"), ("#FFF29C", "#FFB703"),
+    ("#F4D37E", "#E84A5F"), ("#59B2FF", "#FFF2F5"), ("#FFD166", "#FF5978"), ("#63DB7D", "#FFFFFF"),
+    ("#FF8A47", "#FFF3B0"), ("#B58CFF", "#8CF7FF"), ("#FF5C8A", "#FFFFFF"), ("#4ECDC4", "#FFE66D"),
+    ("#F77F00", "#FCBF49"), ("#8338EC", "#FFBE0B"),
+]
+
+
+def build_104_cosmetics(svg_to_pil):
+    sprites = {}
+    idx = 0
+
+    # 28 Head items (0..27): 14 shapes x 2 colorways
+    for i in range(28):
+        c1, c2 = HEAD_PALETTES[i % len(HEAD_PALETTES)]
+        shape = i % 7
+        if shape == 0:  # Wizard / Party cone hat
+            svg = f'<ellipse cx="56" cy="60" rx="44" ry="9" fill="{c1}" stroke="{INK}" stroke-width="2.5"/><path d="M24 56 L54 8 L86 56 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/><path d="M32 46 Q56 52 80 46" fill="none" stroke="{c2}" stroke-width="4.5"/>'
+        elif shape == 1:  # Crown / Tiara
+            svg = f'<path d="M16 44 L20 14 L36 30 L50 8 L64 30 L80 14 L84 44 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/><circle cx="50" cy="28" r="4.5" fill="{c2}"/>'
+        elif shape == 2:  # Flower / Leaf Crown
+            svg = f'<path d="M18 32 Q58 20 98 32" fill="none" stroke="#47A857" stroke-width="5" stroke-linecap="round"/><circle cx="32" cy="25" r="8" fill="{c1}" stroke="{INK}" stroke-width="2"/><circle cx="58" cy="19" r="9" fill="{c2}" stroke="{INK}" stroke-width="2"/><circle cx="84" cy="25" r="8" fill="{c1}" stroke="{INK}" stroke-width="2"/>'
+        elif shape == 3:  # Beanie / Beret
+            svg = f'<circle cx="42" cy="14" r="8" fill="{c2}" stroke="{INK}" stroke-width="2.3"/><path d="M14 50 C14 20, 70 20, 70 50 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5"/><rect x="10" y="44" width="64" height="13" rx="6.5" fill="{c1}" stroke="{INK}" stroke-width="2.5"/>'
+        elif shape == 4:  # Halo / Star Ring
+            svg = f'<ellipse cx="56" cy="21" rx="40" ry="10" fill="none" stroke="{c1}" stroke-width="6.5"/><ellipse cx="56" cy="21" rx="40" ry="10" fill="none" stroke="{c2}" stroke-width="2.4"/>'
+        elif shape == 5:  # Cat Ears Headband!
+            svg = f'<path d="M22 44 C22 18, 90 18, 90 44" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round"/><polygon points="24,34 22,10 42,24" fill="{c1}" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/><polygon points="88,34 90,10 70,24" fill="{c1}" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/>'
+        else:  # Leaf / Sprout / Umbrella Cap
+            svg = f'<path d="M14 38 C18 14, 86 14, 90 38 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5"/><circle cx="52" cy="14" r="5" fill="{c2}" stroke="{INK}" stroke-width="2"/>'
+        w, h = (112, 72) if shape in (0, 3) else (104, 54)
+        sprites[f"cos_{idx:03d}"] = (svg_to_pil(svg, w, h), 0.5, 0.5)
+        idx += 1
+
+    # 24 Face items (28..51): Goggles, Round Glasses, Star Shades, Heart Glasses, Cat Whiskers, Blush Stickers
+    for i in range(24):
+        c1, c2 = HEAD_PALETTES[i % len(HEAD_PALETTES)]
+        shape = i % 6
+        if shape == 0:  # Aviator Goggles
+            svg = f'<rect x="10" y="18" width="92" height="10" rx="4" fill="#594038" stroke="{INK}" stroke-width="2"/><circle cx="36" cy="24" r="14" fill="{c1}" stroke="{INK}" stroke-width="2.6"/><circle cx="76" cy="24" r="14" fill="{c1}" stroke="{INK}" stroke-width="2.6"/>'
+        elif shape == 1:  # Round Glasses
+            svg = f'<line x1="48" y1="24" x2="64" y2="24" stroke="{INK}" stroke-width="3"/><circle cx="34" cy="24" r="14" fill="{c2}" fill-opacity="0.35" stroke="{c1}" stroke-width="3.2"/><circle cx="78" cy="24" r="14" fill="{c2}" fill-opacity="0.35" stroke="{c1}" stroke-width="3.2"/>'
+        elif shape == 2:  # Star Shades
+            svg = f'<polygon points="34,10 38,20 48,20 40,26 43,36 34,30 25,36 28,26 20,20 30,20" fill="{c1}" stroke="{INK}" stroke-width="2.2"/><polygon points="78,10 82,20 92,20 84,26 87,36 78,30 69,36 72,26 64,20 74,20" fill="{c1}" stroke="{INK}" stroke-width="2.2"/>'
+        elif shape == 3:  # Heart Glasses
+            svg = f'<circle cx="30" cy="20" r="8" fill="{c1}" stroke="{INK}" stroke-width="2"/><circle cx="40" cy="20" r="8" fill="{c1}" stroke="{INK}" stroke-width="2"/><circle cx="72" cy="20" r="8" fill="{c1}" stroke="{INK}" stroke-width="2"/><circle cx="82" cy="20" r="8" fill="{c1}" stroke="{INK}" stroke-width="2"/>'
+        elif shape == 4:  # Cat Whiskers!
+            svg = f'<line x1="12" y1="18" x2="32" y2="22" stroke="{c1}" stroke-width="3" stroke-linecap="round"/><line x1="10" y1="28" x2="32" y2="28" stroke="{c1}" stroke-width="3" stroke-linecap="round"/><line x1="100" y1="18" x2="80" y2="22" stroke="{c1}" stroke-width="3" stroke-linecap="round"/><line x1="102" y1="28" x2="80" y2="28" stroke="{c1}" stroke-width="3" stroke-linecap="round"/>'
+        else:  # Cute Band-Aid / Star Sticker
+            svg = f'<rect x="66" y="14" width="24" height="12" rx="5" transform="rotate(-14 78 20)" fill="{c2}" stroke="{INK}" stroke-width="2"/>'
+        sprites[f"cos_{idx:03d}"] = (svg_to_pil(svg, 112, 48), 0.5, 0.5)
+        idx += 1
+
+    # 26 Neck items (52..77): Scarf, Ribbon, Bowtie, Yarn Collar, Flower Lei, Medallion
+    for i in range(26):
+        c1, c2 = HEAD_PALETTES[i % len(HEAD_PALETTES)]
+        shape = i % 5
+        if shape == 0:  # Cozy Scarf
+            svg = f'<path d="M16 18 Q60 30 104 18 Q106 32 94 34 Q60 44 26 34 Q14 32 16 18 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5"/><path d="M74 28 L92 48 L74 50 L64 34 Z" fill="{c2}" stroke="{INK}" stroke-width="2.3"/>'
+        elif shape == 1:  # Ribbon / Bowtie
+            svg = f'<path d="M56 26 L26 12 L26 40 Z" fill="{c1}" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/><path d="M56 26 L86 12 L86 40 Z" fill="{c1}" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/><circle cx="56" cy="26" r="7" fill="{c2}" stroke="{INK}" stroke-width="2.3"/>'
+        elif shape == 2:  # Cat Yarn Collar + Charm (no bell, cozy star charm!)
+            svg = f'<path d="M20 20 Q60 34 100 20" fill="none" stroke="{c1}" stroke-width="8" stroke-linecap="round"/><circle cx="60" cy="34" r="7" fill="{c2}" stroke="{INK}" stroke-width="2.2"/>'
+        elif shape == 3:  # Flower Lei
+            svg = f'<circle cx="32" cy="26" r="7" fill="{c1}" stroke="{INK}" stroke-width="2"/><circle cx="56" cy="30" r="8" fill="{c2}" stroke="{INK}" stroke-width="2"/><circle cx="80" cy="26" r="7" fill="{c1}" stroke="{INK}" stroke-width="2"/>'
+        else:  # Gold Medallion
+            svg = f'<path d="M32 16 L60 32 L88 16" fill="none" stroke="{c1}" stroke-width="4" stroke-linecap="round"/><polygon points="60,24 63,31 70,31 64,35 66,42 60,38 54,42 56,35 50,31 57,31" fill="{c2}" stroke="{INK}" stroke-width="2"/>'
+        sprites[f"cos_{idx:03d}"] = (svg_to_pil(svg, 116, 54), 0.5, 0.5)
+        idx += 1
+
+    # 26 Back items (78..103): Butterfly Wings, Angel Wings, Cape, Backpack, Cat Tail, Leaf Cloak
+    for i in range(26):
+        c1, c2 = HEAD_PALETTES[i % len(HEAD_PALETTES)]
+        shape = i % 5
+        if shape == 0:  # Butterfly Wings
+            svg = f'<path d="M50 34 C30 6, 6 10, 10 30 C14 44, 34 46, 50 38 Z" fill="{c1}" stroke="{INK}" stroke-width="2.4"/><path d="M54 34 C74 6, 98 10, 94 30 C90 44, 70 46, 54 38 Z" fill="{c1}" stroke="{INK}" stroke-width="2.4"/><circle cx="26" cy="26" r="5" fill="{c2}"/><circle cx="78" cy="26" r="5" fill="{c2}"/>'
+        elif shape == 1:  # Cape
+            svg = f'<path d="M26 14 L78 14 L92 64 Q52 54 12 64 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5" stroke-linejoin="round"/><circle cx="52" cy="16" r="5" fill="{c2}" stroke="{INK}" stroke-width="2"/>'
+        elif shape == 2:  # Backpack
+            svg = f'<rect x="24" y="14" width="56" height="48" rx="14" fill="{c1}" stroke="{INK}" stroke-width="2.6"/><rect x="30" y="36" width="44" height="20" rx="8" fill="{c2}" stroke="{INK}" stroke-width="2"/>'
+        elif shape == 3:  # Cozy Cat Tail!
+            svg = f'<path d="M52 54 C76 54, 94 38, 86 20 C82 12, 72 18, 76 26 C80 34, 68 44, 52 44 Z" fill="{c1}" stroke="{INK}" stroke-width="2.5"/>'
+        else:  # Leaf / Fairy Wings
+            svg = f'<path d="M50 36 C28 14, 8 18, 12 36 C16 48, 36 48, 50 40 Z" fill="{c2}" stroke="{INK}" stroke-width="2.3"/><path d="M54 36 C76 14, 96 18, 92 36 C88 48, 68 48, 54 40 Z" fill="{c2}" stroke="{INK}" stroke-width="2.3"/>'
+        sprites[f"cos_{idx:03d}"] = (svg_to_pil(svg, 104, 68), 0.5, 0.5)
+        idx += 1
+
+    return sprites

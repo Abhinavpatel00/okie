@@ -14,9 +14,10 @@ struct FrameData {
     float4 hill_far;
     float4 hill_near;
     float4 cloud_col;
-    float4 params;   // x: time, y: altitude_m, z: star_alpha, w: aurora_alpha
-    float4 view;     // x: world_w, y: world_h, z: cam_y, w: shake_y
-    float4 screen;   // x: sw, y: sh, z: scale, w: flash
+    float4 params;    // x: time, y: altitude_m, z: star_alpha, w: aurora_alpha
+    float4 view;      // x: world_w, y: world_h, z: cam_y, w: shake_y
+    float4 screen;    // x: sw, y: sh, z: scale, w: flash
+    float4 season_fx; // x: petal_vis, y: snow_vis, z: monsoon_vis, w: warm_mote_vis
 };
 [[vk::binding(1, 3)]] ConstantBuffer<FrameData> g_fd;
 
@@ -58,6 +59,49 @@ float hash21(float2 p) {
     return frac(p.x * p.y);
 }
 
+// ---- OKLAB COLOR SPACE HELPERS ----
+float3 srgb_to_lin(float3 c) {
+    return pow(max(c, float3(0.0, 0.0, 0.0)), float3(2.2, 2.2, 2.2));
+}
+
+float3 lin_to_srgb(float3 c) {
+    return pow(max(c, float3(0.0, 0.0, 0.0)), float3(1.0 / 2.2, 1.0 / 2.2, 1.0 / 2.2));
+}
+
+float3 lin_to_oklab(float3 c) {
+    float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
+    float m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
+    float s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
+    float l_ = pow(max(l, 1e-6), 1.0 / 3.0);
+    float m_ = pow(max(m, 1e-6), 1.0 / 3.0);
+    float s_ = pow(max(s, 1e-6), 1.0 / 3.0);
+    return float3(
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    );
+}
+
+float3 oklab_to_lin(float3 c) {
+    float l_ = c.x + 0.3963377774 * c.y + 0.2158037573 * c.z;
+    float m_ = c.x - 0.1055613458 * c.y - 0.0638541728 * c.z;
+    float s_ = c.x - 0.0894841775 * c.y - 1.2914855480 * c.z;
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+    return float3(
+        +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    );
+}
+
+float3 lerp_oklab(float3 a_srgb, float3 b_srgb, float t) {
+    float3 a_ok = lin_to_oklab(srgb_to_lin(a_srgb));
+    float3 b_ok = lin_to_oklab(srgb_to_lin(b_srgb));
+    return saturate(lin_to_srgb(oklab_to_lin(lerp(a_ok, b_ok, t))));
+}
+
 float hill_wave(float x, float f1, float f2, float p1, float p2) {
     return 0.58 * sin(x * f1 + p1) + 0.42 * sin(x * f2 + p2);
 }
@@ -80,11 +124,11 @@ float4 fs_sky(ScreenOut i) : SV_Target0 {
     float star_vis   = g_fd.params.z;
     float aurora_vis = g_fd.params.w;
 
-    // 3-stop sunlit atmospheric sky gradient
+    // 3-stop sunlit atmospheric sky gradient in Oklab color space
     float g_hi = smoothstep(0.0, 0.56, uv.y);
     float g_lo = smoothstep(0.42, 1.0, uv.y);
-    float3 col = lerp(g_fd.sky_top.rgb, g_fd.sky_mid.rgb, g_hi);
-    col = lerp(col, g_fd.sky_hor.rgb, g_lo);
+    float3 col = lerp_oklab(g_fd.sky_top.rgb, g_fd.sky_mid.rgb, g_hi);
+    col = lerp_oklab(col, g_fd.sky_hor.rgb, g_lo);
 
     // Warm sunlit disc & soft atmospheric aura (drifts gradually down into sunset as you climb)
     float2 aspect = float2(g_fd.screen.x / max(g_fd.screen.y, 1.0), 1.0);
@@ -148,18 +192,66 @@ float4 fs_sky(ScreenOut i) : SV_Target0 {
         col = lerp(col, c2_col, m2 * 0.60 * cloud_fade);
     }
 
-    // Distant rolling sage-green hills + misty ridge separation near valley floor (0m..460m)
+    // Distant rolling hills + seasonal ridge silhouettes + misty valley separation
     float ridge_fade = clamp(1.0 - alt / 460.0, 0.0, 1.0);
     if (ridge_fade > 0.01) {
+        float snow_vis = g_fd.season_fx.y;
         float far_y  = 0.79 + alt * 0.00060 + 0.060 * hill_wave(uv.x, 3.6, 8.2, 0.7, 2.4);
         float near_y = 0.88 + alt * 0.00105 + 0.052 * hill_wave(uv.x, 4.9, 10.6, 2.2, 0.9);
+        // Sharper alpine peaks when in Winter Frost
+        float peak = abs(frac(uv.x * 2.5 + 0.2) - 0.5) * 0.14;
+        far_y  -= peak * snow_vis;
+        near_y -= peak * 0.8 * snow_vis;
+
         float m_far  = smoothstep(far_y - 0.003, far_y + 0.003, uv.y);
         float m_near = smoothstep(near_y - 0.003, near_y + 0.003, uv.y);
         col = lerp(col, g_fd.hill_far.rgb,  m_far  * ridge_fade);
-        // subtle valley mist band between far and near hills
         float mist = exp(-abs(uv.y - near_y) * 28.0) * 0.25 * ridge_fade;
         col = lerp(col, g_fd.sky_hor.rgb, mist);
         col = lerp(col, g_fd.hill_near.rgb, m_near * ridge_fade);
+        // Crisp snow cap highlight along winter ridges
+        if (snow_vis > 0.02) {
+            float cap = smoothstep(near_y - 0.003, near_y + 0.002, uv.y) * (1.0 - smoothstep(near_y + 0.016, near_y + 0.028, uv.y));
+            col = lerp(col, float3(0.95, 0.98, 1.0), cap * snow_vis * ridge_fade * 0.85);
+        }
+    }
+
+    // Seasonal background atmospheric particles (bokeh petals / winter snow / monsoon mist / warm motes)
+    float petal_vis = g_fd.season_fx.x;
+    float snow_vis2 = g_fd.season_fx.y;
+    float mons_vis  = g_fd.season_fx.z;
+    float mote_vis  = g_fd.season_fx.w;
+    if (petal_vis + snow_vis2 + mote_vis > 0.02) {
+        float2 st = float2(uv.x * aspect.x * 9.0 + sin(uv.y * 5.0 + t * 0.7) * 0.25, uv.y * 9.0 - t * 0.35);
+        float2 cell = floor(st);
+        float2 f = frac(st) - 0.5;
+        float rnd = hash21(cell + 19.3);
+        if (rnd > 0.72) {
+            float2 off = float2(hash21(cell + 3.1), hash21(cell + 7.7)) - 0.5;
+            float2 d = f - off * 0.45;
+            float ang = t * (1.2 + rnd) + rnd * 12.0;
+            float cs = cos(ang), sn = sin(ang);
+            float2 rd = float2(d.x * cs - d.y * sn, d.x * sn + d.y * cs);
+            float shape = (snow_vis2 > petal_vis)
+                ? (1.0 - smoothstep(0.06, 0.14, length(d)))
+                : (1.0 - smoothstep(0.06, 0.16, length(rd * float2(0.8, 1.45))));
+            float3 pcol = lerp(float3(1.0, 0.76, 0.86), float3(1.0, 0.88, 0.62), step(0.5, mote_vis));
+            pcol = lerp(pcol, float3(0.94, 0.98, 1.0), snow_vis2);
+            float vis = max(petal_vis, max(snow_vis2, mote_vis));
+            col = lerp(col, pcol, shape * vis * 0.42);
+        }
+    }
+    if (mons_vis > 0.02) {
+        float streak = sin((uv.x * 18.0 + uv.y * 6.0) - t * 4.5) * 0.5 + 0.5;
+        float fine = step(0.94, hash21(floor(float2(uv.x * 48.0 + uv.y * 16.0, uv.y * 12.0 - t * 3.0))));
+        col += float3(0.70, 0.92, 0.96) * fine * streak * mons_vis * 0.18;
+        // Subtle post-rain prism rainbow arc in the upper sky
+        float2 rc = (uv - float2(0.5, 0.72)) * aspect;
+        float rr = length(rc);
+        float arc_m = exp(-pow((rr - 0.56) * 26.0, 2.0)) * (1.0 - smoothstep(0.45, 0.72, uv.y));
+        float band = clamp((rr - 0.52) / 0.08, 0.0, 1.0);
+        float3 rb = lerp_oklab(float3(1.0, 0.55, 0.65), float3(0.55, 0.92, 1.0), band);
+        col += rb * arc_m * mons_vis * 0.14;
     }
 
     // Subtle cold-press paper tooth (<= 2.2% contrast)

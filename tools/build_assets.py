@@ -484,100 +484,271 @@ def build_sprites():
         ),
         0.5, 0.5,
     )
+    sprites["ico_btn_l"] = (
+        svg_to_pil(
+            f"""<path d="M31 10 L15 24 L31 38" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>""",
+            48, 48,
+        ),
+        0.5, 0.5,
+    )
+    sprites["ico_btn_r"] = (
+        svg_to_pil(
+            f"""<path d="M17 10 L33 24 L17 38" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>""",
+            48, 48,
+        ),
+        0.5, 0.5,
+    )
+
+    # 12. Cohesive Seasonal Platforms (168x58, anchor y=0.22)
+    def make_plat(gid, top1, top2, top3, bot1, bot2, trim_svg=""):
+        return (
+            svg_to_pil(
+                f"""<defs>
+                {lin_grad(gid+"b", "0%", "0%", "0%", "100%", [(0, bot1, 1), (1, bot2, 1)])}
+                {lin_grad(gid+"t", "0%", "0%", "0%", "100%", [(0, top1, 1), (0.5, top2, 1), (1, top3, 1)])}
+                </defs>
+                <ellipse cx="84" cy="45" rx="68" ry="9" fill="{INK}" opacity="0.16"/>
+                <path d="M16 17 Q84 12 152 17 C156 29, 142 41, 120 43 C96 46, 70 46, 48 43 C26 40, 12 29, 16 17 Z" fill="url(#{gid}b)" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+                <path d="M10 15 C12 7, 28 5, 48 6 C72 4, 98 4, 122 6 C142 6, 156 9, 158 16 C158 22, 147 26, 134 24 C122 28, 108 26, 94 23 C80 28, 64 27, 50 23 C36 27, 20 26, 10 15 Z" fill="url(#{gid}t)" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+                <path d="M22 10 Q84 7 146 10" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" opacity="0.45"/>
+                {trim_svg}""",
+                168, 58,
+            ),
+            0.5, 0.22,
+        )
+
+    # 0: Spring Blossom
+    sprites["plat_blossom"] = make_plat("s0a", "#FFB7D5", "#FF8AB8", "#E65C94", "#7D564A", "#563832",
+        '<circle cx="32" cy="14" r="4.5" fill="#FFE6F2"/><circle cx="32" cy="14" r="1.8" fill="#FFD166"/>'
+        '<circle cx="132" cy="15" r="4.5" fill="#FFE6F2"/><circle cx="132" cy="15" r="1.8" fill="#FFD166"/>'
+        '<circle cx="84" cy="12" r="3.5" fill="#FFF2F8"/>')
+    sprites["plat_blossom_b"] = make_plat("s0b", "#FFCBE0", "#F79BC1", "#D86A98", "#8A6254", "#5F4038",
+        '<ellipse cx="52" cy="14" rx="5" ry="3" fill="#FFF0F6"/><ellipse cx="114" cy="14" rx="5" ry="3" fill="#FFF0F6"/>')
+
+    # 2: Tropical Monsoon
+    sprites["plat_monsoon"] = make_plat("s2a", "#7FE3C3", "#3EC49B", "#229172", "#47606E", "#2D3F4B",
+        '<path d="M36 26 Q34 34 38 38" fill="none" stroke="#99F6D8" stroke-width="2.4" stroke-linecap="round"/>'
+        '<path d="M130 25 Q132 33 128 37" fill="none" stroke="#99F6D8" stroke-width="2.4" stroke-linecap="round"/>')
+    sprites["plat_canopy"] = make_plat("s2b", "#9AE68A", "#54BD68", "#2E8A49", "#5C4B3E", "#3B2F27",
+        '<circle cx="44" cy="13" r="3.2" fill="#E3FFBA"/><circle cx="122" cy="13" r="3.2" fill="#E3FFBA"/>')
+
+    # 3: Sunlit Desert
+    sprites["plat_desert"] = make_plat("s3a", "#FFD38A", "#F2A950", "#C97A2E", "#A65A38", "#733923",
+        '<path d="M40 16 L54 16 L47 22 Z" fill="#46D6C8" opacity="0.85"/><path d="M114 16 L128 16 L121 22 Z" fill="#46D6C8" opacity="0.85"/>')
+    sprites["plat_desert_b"] = make_plat("s3b", "#FFE0A8", "#EB9F4C", "#BE6E29", "#945034", "#633222",
+        '<rect x="68" y="13" width="32" height="5" rx="2.5" fill="#52E0D2" opacity="0.85"/>')
+
+    # 4: Autumn Harvest
+    sprites["plat_autumn"] = make_plat("s4a", "#FFB35C", "#E87A35", "#B84C20", "#6B4232", "#472A20",
+        '<ellipse cx="38" cy="14" rx="5.5" ry="3.2" fill="#FFE07D"/><ellipse cx="128" cy="14" rx="5.5" ry="3.2" fill="#FF6B4A"/>')
+    sprites["plat_autumn_b"] = make_plat("s4b", "#FFC970", "#E38B3A", "#AD5824", "#754A38", "#4D2F24",
+        '<circle cx="84" cy="13" r="4" fill="#FFE48F"/><circle cx="54" cy="16" r="3" fill="#FF7657"/>')
+
+    # 5: Winter Frost
+    sprites["plat_snow"] = make_plat("s5a", "#FFFFFF", "#DCF0FF", "#A8D4F5", "#5C7394", "#3E506B",
+        '<path d="M44 25 L48 34 L52 25" fill="#DCF0FF" stroke="{INK}" stroke-width="1.6"/>'
+        '<path d="M116 25 L120 34 L124 25" fill="#DCF0FF" stroke="{INK}" stroke-width="1.6"/>')
+    sprites["plat_frost"] = (
+        svg_to_pil(
+            f"""<defs>
+            {lin_grad("iceT", "0%", "0%", "0%", "100%", [(0, "#E8FBFF", 1), (0.45, "#9EEBFF", 1), (1, "#55C4F2", 1)])}
+            </defs>
+            <ellipse cx="84" cy="43" rx="68" ry="8" fill="{INK}" opacity="0.14"/>
+            <path d="M14 13 C16 6, 36 5, 84 5 C132 5, 152 6, 154 13 L148 30 C142 36, 126 37, 84 37 C42 37, 26 36, 20 30 Z" fill="url(#iceT)" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M28 11 L48 11 L38 22 Z" fill="#FFFFFF" opacity="0.55"/>
+            <path d="M98 10 L118 10 L108 21 Z" fill="#FFFFFF" opacity="0.45"/>
+            <path d="M24 9 Q84 6 144 9" fill="none" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" opacity="0.8"/>""",
+            168, 54,
+        ),
+        0.5, 0.22,
+    )
+
+    # 6: Aurora Cosmos
+    sprites["plat_celestial"] = make_plat("s6a", "#9CE8FF", "#68A8FF", "#4868D8", "#352A63", "#1E1740",
+        '<polygon points="44,9 46,14 51,15 46,16 44,21 42,16 37,15 42,14" fill="#FFF6B3"/>'
+        '<polygon points="124,9 126,14 131,15 126,16 124,21 122,16 117,15 122,14" fill="#FFF6B3"/>')
+    sprites["plat_crystal"] = make_plat("s6b", "#E0B3FF", "#A970FF", "#7342CC", "#3A2866", "#231742",
+        '<polygon points="84,7 89,14 84,21 79,14" fill="#7CF7FF" stroke="{INK}" stroke-width="1.5"/>')
+
+    # 13. Mechanical Platforms (Elevator & Phase)
+    sprites["plat_elev"] = (
+        svg_to_pil(
+            f"""<defs>
+            {lin_grad("elB", "0%", "0%", "0%", "100%", [(0, "#FFE082", 1), (0.5, "#F2B649", 1), (1, "#C47D27", 1)])}
+            </defs>
+            <ellipse cx="84" cy="43" rx="64" ry="8" fill="{INK}" opacity="0.16"/>
+            <rect x="14" y="9" width="140" height="24" rx="11" fill="url(#elB)" stroke="{INK}" stroke-width="2.6"/>
+            <path d="M74 22 L84 13 L94 22" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M26 14 L52 14" stroke="#FFF4C2" stroke-width="2.2" stroke-linecap="round" opacity="0.7"/>
+            <path d="M116 14 L142 14" stroke="#FFF4C2" stroke-width="2.2" stroke-linecap="round" opacity="0.7"/>""",
+            168, 54,
+        ),
+        0.5, 0.25,
+    )
+    sprites["plat_phase"] = (
+        svg_to_pil(
+            f"""<defs>
+            {lin_grad("phB", "0%", "0%", "0%", "100%", [(0, "#C79BFF", 1), (1, "#7B4CE0", 1)])}
+            </defs>
+            <rect x="14" y="8" width="140" height="24" rx="12" fill="url(#phB)" stroke="{INK}" stroke-width="2.6"/>
+            <path d="M28 14 Q84 11 140 14" fill="none" stroke="#F3E6FF" stroke-width="2.4" stroke-linecap="round" opacity="0.75"/>
+            <circle cx="48" cy="20" r="3" fill="#8CF7FF"/><circle cx="84" cy="20" r="3.5" fill="#8CF7FF"/><circle cx="120" cy="20" r="3" fill="#8CF7FF"/>""",
+            168, 48,
+        ),
+        0.5, 0.22,
+    )
+    sprites["plat_phase_ghost"] = (
+        svg_to_pil(
+            f"""<rect x="14" y="8" width="140" height="24" rx="12" fill="#B58CFF" fill-opacity="0.22" stroke="#D8C2FF" stroke-width="2.4" stroke-dasharray="8 6"/>""",
+            168, 48,
+        ),
+        0.5, 0.22,
+    )
+
+    # 14. Cohesive Hazard (Storm/Frost Thorn Drop) & Giant Powerup
+    sprites["hazard_shard"] = (
+        svg_to_pil(
+            f"""<defs>
+            {rad_grad("hzG", "50%", "58%", "52%", [(0, "#FF9EBA", 1), (0.55, "#E03B70", 1), (1, "#7B1D4E", 1)])}
+            </defs>
+            <path d="M24 4 C29 18, 40 28, 40 39 C40 48, 33 54, 24 54 C15 54, 8 48, 8 39 C8 28, 19 18, 24 4 Z" fill="url(#hzG)" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+            <path d="M24 14 C27 23, 32 30, 32 37 C32 42, 28 45, 24 45 C20 45, 16 42, 16 37 C16 30, 21 23, 24 14 Z" fill="#FFD1E1" opacity="0.45"/>
+            <ellipse cx="19" cy="34" rx="2.6" ry="5" transform="rotate(-14 19 34)" fill="#FFFFFF" opacity="0.75"/>""",
+            48, 58,
+        ),
+        0.5, 0.5,
+    )
+    sprites["pickup_giant"] = (
+        svg_to_pil(
+            f"""<defs>
+            {rad_grad("pgG", "38%", "35%", "62%", [(0, "#FFF6A3", 1), (0.55, "#FFB732", 1), (1, "#E66E19", 1)])}
+            </defs>
+            <circle cx="26" cy="27" r="18" fill="url(#pgG)" stroke="{INK}" stroke-width="2.6"/>
+            <polygon points="26,14 29,22 38,22 31,27 33,36 26,31 19,36 21,27 14,22 23,22" fill="#FFFBE0" stroke="{INK}" stroke-width="1.6" stroke-linejoin="round"/>""",
+            52, 52,
+        ),
+        0.5, 0.5,
+    )
+
+    # 15. Seven Distinct Characters (72x72, clean Storybook silhouettes)
+    def make_char(svg_inner):
+        return (svg_to_pil(svg_inner, 72, 72), 0.5, 0.5)
+
+    sprites["char_sprout"] = make_char(
+        f"""<defs>{rad_grad("c0", "38%", "34%", "65%", [(0, "#FFFDF5", 1), (0.65, "#FFF3D6", 1), (1, "#E8D0A8", 1)])}</defs>
+        <ellipse cx="36" cy="39" rx="25" ry="23" fill="url(#c0)" stroke="{INK}" stroke-width="2.8"/>
+        <ellipse cx="29" cy="27" rx="7" ry="4" transform="rotate(-20 29 27)" fill="#FFFFFF" opacity="0.7"/>"""
+    )
+    sprites["char_rose"] = make_char(
+        f"""<defs>{rad_grad("c1", "38%", "34%", "65%", [(0, "#FFF2F7", 1), (0.65, "#FFB8D4", 1), (1, "#E37BA5", 1)])}</defs>
+        <ellipse cx="36" cy="40" rx="25" ry="22" fill="url(#c1)" stroke="{INK}" stroke-width="2.8"/>
+        <path d="M28 19 C24 10, 34 8, 36 16 C38 8, 48 10, 44 19 Z" fill="#FF85B3" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>"""
+    )
+    sprites["char_mint"] = make_char(
+        f"""<defs>{rad_grad("c2", "38%", "34%", "65%", [(0, "#F0FFF8", 1), (0.65, "#9BF0CB", 1), (1, "#50BF94", 1)])}</defs>
+        <ellipse cx="36" cy="40" rx="25" ry="22" fill="url(#c2)" stroke="{INK}" stroke-width="2.8"/>
+        <circle cx="31" cy="17" r="5" fill="#73E6A8" stroke="{INK}" stroke-width="2"/><circle cx="41" cy="17" r="5" fill="#73E6A8" stroke="{INK}" stroke-width="2"/>"""
+    )
+    sprites["char_bunny"] = make_char(
+        f"""<defs>{rad_grad("c3", "38%", "34%", "65%", [(0, "#FFFFFF", 1), (0.65, "#E0F2FF", 1), (1, "#A8D0F0", 1)])}</defs>
+        <ellipse cx="25" cy="19" rx="6" ry="15" transform="rotate(-10 25 19)" fill="#F2F9FF" stroke="{INK}" stroke-width="2.6"/>
+        <ellipse cx="25" cy="20" rx="3" ry="9" transform="rotate(-10 25 20)" fill="#FFB8D2"/>
+        <ellipse cx="47" cy="19" rx="6" ry="15" transform="rotate(10 47 19)" fill="#F2F9FF" stroke="{INK}" stroke-width="2.6"/>
+        <ellipse cx="47" cy="20" rx="3" ry="9" transform="rotate(10 47 20)" fill="#FFB8D2"/>
+        <ellipse cx="36" cy="43" rx="24" ry="21" fill="url(#c3)" stroke="{INK}" stroke-width="2.8"/>"""
+    )
+    sprites["char_kitsune"] = make_char(
+        f"""<defs>{rad_grad("c4", "38%", "34%", "65%", [(0, "#FFF8EE", 1), (0.65, "#FFD2A6", 1), (1, "#EB9259", 1)])}</defs>
+        <polygon points="15,32 14,10 30,22" fill="#FFA86B" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+        <polygon points="57,32 58,10 42,22" fill="#FFA86B" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+        <ellipse cx="36" cy="41" rx="25" ry="22" fill="url(#c4)" stroke="{INK}" stroke-width="2.8"/>
+        <polygon points="36,24 38,28 42,29 38,30 36,34 34,30 30,29 34,28" fill="#FF5978"/>"""
+    )
+    sprites["char_slime"] = make_char(
+        f"""<defs>{rad_grad("c5", "38%", "34%", "65%", [(0, "#B3F6FF", 1), (0.55, "#6B9DFF", 1), (1, "#5348C7", 1)])}</defs>
+        <path d="M12 44 C12 24, 24 14, 36 14 C48 14, 60 24, 60 44 C60 57, 50 63, 36 63 C22 63, 12 57, 12 44 Z" fill="url(#c5)" stroke="{INK}" stroke-width="2.8"/>
+        <polygon points="36,24 38,29 43,30 38,31 36,36 34,31 29,30 34,29" fill="#FFF7B2" opacity="0.9"/>"""
+    )
+    sprites["char_acorn"] = make_char(
+        f"""<defs>{rad_grad("c6", "38%", "34%", "65%", [(0, "#FFE4BA", 1), (0.65, "#E0A56C", 1), (1, "#B06D3B", 1)])}</defs>
+        <ellipse cx="36" cy="43" rx="23" ry="20" fill="url(#c6)" stroke="{INK}" stroke-width="2.8"/>
+        <path d="M12 33 C14 17, 58 17, 60 33 C52 29, 20 29, 12 33 Z" fill="#7D492D" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
+        <path d="M36 18 L38 10" stroke="{INK}" stroke-width="3.2" stroke-linecap="round"/>"""
+    )
     return sprites
 
 
 def build_cosmetics():
-    """Slice the wearable row of the Mochi Adventure sheet into atlas sprites."""
-    if not os.path.exists(SHEET_PATH):
-        print(f"WARN: cosmetic sheet not found at {SHEET_PATH}; skipping")
-        return {}
+    """Self-contained Storybook SVG wearables matching the ink outline."""
+    def c_svg(w, h, body):
+        return (svg_to_pil(body, w, h), 0.5, 0.5)
 
-    sheet = Image.open(SHEET_PATH).convert("RGBA")
-    alpha = np.array(sheet)[:, :, 3]
-    rows = (alpha > 16).sum(1)
+    c = {}
+    c["cos_scarf"] = c_svg(120, 56,
+        f'<path d="M16 18 Q60 30 104 18 Q106 32 94 34 Q60 44 26 34 Q14 32 16 18 Z" fill="#FF6B7A" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>'
+        f'<path d="M74 28 L92 48 L74 50 L64 34 Z" fill="#E84A5F" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/>')
+    c["cos_goggles"] = c_svg(112, 48,
+        f'<rect x="10" y="18" width="92" height="10" rx="4" fill="#594038" stroke="{INK}" stroke-width="2.2"/>'
+        f'<circle cx="36" cy="24" r="15" fill="#7DE5FF" stroke="{INK}" stroke-width="2.8"/>'
+        f'<circle cx="76" cy="24" r="15" fill="#7DE5FF" stroke="{INK}" stroke-width="2.8"/>'
+        f'<circle cx="31" cy="19" r="4" fill="#FFFFFF" opacity="0.75"/><circle cx="71" cy="19" r="4" fill="#FFFFFF" opacity="0.75"/>')
+    c["cos_wizhat"] = c_svg(112, 76,
+        f'<ellipse cx="56" cy="62" rx="48" ry="10" fill="#5A4299" stroke="{INK}" stroke-width="2.6"/>'
+        f'<path d="M24 58 L52 8 L88 58 Z" fill="#6F52BA" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>'
+        f'<path d="M31 48 Q56 54 81 48" fill="none" stroke="#FFD166" stroke-width="4.5"/>')
+    c["cos_flower"] = c_svg(116, 52,
+        f'<path d="M18 32 Q58 20 98 32" fill="none" stroke="#47A857" stroke-width="5" stroke-linecap="round"/>'
+        f'<circle cx="32" cy="26" r="8" fill="#FF94B8" stroke="{INK}" stroke-width="2"/><circle cx="32" cy="26" r="3" fill="#FFE066"/>'
+        f'<circle cx="58" cy="20" r="9" fill="#FFFFFF" stroke="{INK}" stroke-width="2"/><circle cx="58" cy="20" r="3.5" fill="#FFE066"/>'
+        f'<circle cx="84" cy="26" r="8" fill="#FF94B8" stroke="{INK}" stroke-width="2"/><circle cx="84" cy="26" r="3" fill="#FFE066"/>')
+    c["cos_earmuffs"] = c_svg(112, 68,
+        f'<path d="M22 40 C22 10, 90 10, 90 40" fill="none" stroke="#FF758F" stroke-width="7" stroke-linecap="round"/>'
+        f'<ellipse cx="18" cy="42" rx="12" ry="16" fill="#FFE5EC" stroke="{INK}" stroke-width="2.6"/>'
+        f'<ellipse cx="94" cy="42" rx="12" ry="16" fill="#FFE5EC" stroke="{INK}" stroke-width="2.6"/>')
+    c["cos_halo"] = c_svg(112, 42,
+        f'<ellipse cx="56" cy="21" rx="42" ry="11" fill="none" stroke="#FFF29C" stroke-width="7"/>'
+        f'<ellipse cx="56" cy="21" rx="42" ry="11" fill="none" stroke="#FFB703" stroke-width="2.5"/>')
+    c["cos_wing_r"] = c_svg(68, 64,
+        f'<path d="M10 38 C22 10, 58 8, 60 24 C60 36, 42 46, 12 48 Z" fill="#FFFFFF" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>'
+        f'<path d="M18 36 Q38 22 50 24" fill="none" stroke="#D9ECFF" stroke-width="3" stroke-linecap="round"/>')
+    c["cos_wing_l"] = c_svg(68, 64,
+        f'<path d="M58 38 C46 10, 10 8, 8 24 C8 36, 26 46, 56 48 Z" fill="#FFFFFF" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>'
+        f'<path d="M50 36 Q30 22 18 24" fill="none" stroke="#D9ECFF" stroke-width="3" stroke-linecap="round"/>')
+    c["cos_bfly"] = c_svg(104, 64,
+        f'<path d="M50 34 C30 6, 6 10, 10 30 C14 44, 34 46, 50 38 Z" fill="#9CE5FF" stroke="{INK}" stroke-width="2.4"/>'
+        f'<path d="M54 34 C74 6, 98 10, 94 30 C90 44, 70 46, 54 38 Z" fill="#9CE5FF" stroke="{INK}" stroke-width="2.4"/>'
+        f'<circle cx="26" cy="26" r="5" fill="#FFF3B0"/><circle cx="78" cy="26" r="5" fill="#FFF3B0"/>')
+    c["cos_backpack"] = c_svg(92, 76,
+        f'<rect x="18" y="16" width="56" height="50" rx="14" fill="#D98245" stroke="{INK}" stroke-width="2.8"/>'
+        f'<rect x="24" y="38" width="44" height="22" rx="8" fill="#B5622B" stroke="{INK}" stroke-width="2.2"/>'
+        f'<rect x="41" y="28" width="10" height="8" rx="3" fill="#FFD166" stroke="{INK}" stroke-width="1.8"/>')
+    c["cos_strawhat"] = c_svg(116, 60,
+        f'<ellipse cx="58" cy="42" rx="52" ry="12" fill="#F4D37E" stroke="{INK}" stroke-width="2.6"/>'
+        f'<path d="M30 40 C32 14, 84 14, 86 40 Z" fill="#F7DF9C" stroke="{INK}" stroke-width="2.6"/>'
+        f'<path d="M31 34 Q58 39 85 34" fill="none" stroke="#E84A5F" stroke-width="5"/>')
+    c["cos_beanie"] = c_svg(84, 72,
+        f'<circle cx="42" cy="14" r="9" fill="#FFF2F5" stroke="{INK}" stroke-width="2.4"/>'
+        f'<path d="M14 52 C14 22, 70 22, 70 52 Z" fill="#59B2FF" stroke="{INK}" stroke-width="2.6"/>'
+        f'<rect x="10" y="46" width="64" height="14" rx="7" fill="#3B8AE0" stroke="{INK}" stroke-width="2.6"/>')
+    c["cos_cape"] = c_svg(104, 72,
+        f'<path d="M26 14 L78 14 L92 64 Q52 54 12 64 Z" fill="#E84A5F" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>'
+        f'<circle cx="52" cy="16" r="5" fill="#FFD166" stroke="{INK}" stroke-width="2"/>')
+    c["cos_crown"] = c_svg(92, 54,
+        f'<path d="M14 44 L18 14 L34 30 L46 10 L58 30 L74 14 L78 44 Z" fill="#FFD166" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>'
+        f'<circle cx="46" cy="30" r="4" fill="#FF5978"/>')
+    c["cos_ribbon"] = c_svg(88, 52,
+        f'<path d="M44 26 L16 12 L16 40 Z" fill="#FF6B9E" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/>'
+        f'<path d="M44 26 L72 12 L72 40 Z" fill="#FF6B9E" stroke="{INK}" stroke-width="2.4" stroke-linejoin="round"/>'
+        f'<circle cx="44" cy="26" r="7" fill="#FF94B8" stroke="{INK}" stroke-width="2.4"/>')
+    print(f"Built {len(c)} self-contained SVG cosmetic sprites")
+    return c
 
-    bands = []
-    in_band = False
-    for y, v in enumerate(rows):
-        if v > 0 and not in_band:
-            start = y
-            in_band = True
-        elif v == 0 and in_band:
-            bands.append((start, y - 1))
-            in_band = False
-    if in_band:
-        bands.append((start, len(rows) - 1))
-    if len(bands) < 5:
-        print(f"WARN: expected >=5 sprite bands, found {len(bands)}; skipping cosmetics")
-        return {}
 
-    y0, y1 = bands[4]
-    cols = (alpha[y0:y1 + 1] > 16).sum(0)
-    spans = []
-    in_span = False
-    for x, v in enumerate(cols):
-        if v > 0 and not in_span:
-            start = x
-            in_span = True
-        elif v == 0 and in_span:
-            spans.append((start, x - 1))
-            in_span = False
-    if in_span:
-        spans.append((start, len(cols) - 1))
-
-    if len(spans) != len(COSMETIC_NAMES):
-        print(f"WARN: cosmetic row has {len(spans)} pieces, expected {len(COSMETIC_NAMES)}")
-
-    sprites = {}
-    for name, (x0, x1) in zip(COSMETIC_NAMES, spans):
-        strip = alpha[y0:y1 + 1, x0:x1 + 1]
-        ys = np.where(strip.max(1) > 16)[0]
-        ty0, ty1 = y0 + ys.min(), y0 + ys.max()
-        crop = sheet.crop((x0, ty0, x1 + 1, ty1 + 1))
-        sprites[name] = (crop, 0.5, 0.5)
-    print(f"Built {len(sprites)} cosmetic sprites from {os.path.basename(SHEET_PATH)}")
-    return sprites
-
-
-# Wave-1/2 platform + pickup sprites: trimmed, width-normalized PNGs.
-# Sources: tools/extract_platforms.py output (art/src_platforms/) and
-# AI-generated transparent PNGs in art/incoming/ (see extract_platforms.py).
 ART_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "art")
 PNG_SPRITES = [
-    # name, path (relative to art/), target width px, anchor x, anchor y
-    ("plat_snow",        "incoming/plat_snow.png",                168, 0.5, 0.22),
-    ("plat_frost",       "incoming/plat_ice.png",                 168, 0.5, 0.22),
-    ("plat_phase",       "incoming/plat_phase.png",               168, 0.5, 0.22),
-    ("plat_phase_ghost", "incoming/plat_phase_ghost.png",         168, 0.5, 0.22),
-    ("plat_elev",        "src_platforms/sheetparttwo_25.png",     168, 0.5, 0.30),
-    ("plat_bell",        "src_platforms/sheetparttwo_22.png",     168, 0.5, 0.38),
-    ("plat_crystal",     "src_platforms/sheetparttwo_20.png",     168, 0.5, 0.30),
-    ("plat_lava",        "src_platforms/sheetparttwo_34.png",     168, 0.5, 0.22),
-    ("plat_chevron",     "src_platforms/sheetparttwo_29.png",     168, 0.5, 0.22),
     ("star_bumper",      "incoming/star_bumper.png",               72, 0.5, 0.50),
     ("pickup_magnet",    "magnet_pickup.png",                      52, 0.5, 0.50),
     ("pickup_coin",      "incoming/coin.png",                      52, 0.5, 0.50),
-    ("hazard_shard",     "incoming/hazard_shard.png",              44, 0.5, 0.50),
-    ("mochi_rose",       "incoming/mochi_rose.png",                72, 0.5, 0.50),
-    ("mochi_mint",       "incoming/mochi_mint.png",                72, 0.5, 0.50),
-    ("mochi_lavender",   "incoming/mochi_lavender.png",            72, 0.5, 0.50),
-    # Seasonal theme tiles (tools/extract_seasons.py from ~/games season sheets)
-    ("plat_blossom",     "src_seasons/st_spring_11.png",          168, 0.5, 0.25),
-    ("plat_autumn",      "src_seasons/st_autumn_09.png",          168, 0.5, 0.25),
-    ("plat_monsoon",     "src_seasons/p2_monsoon_02.png",         168, 0.5, 0.25),
-    ("plat_desert",      "src_seasons/p2_desert_04.png",          168, 0.5, 0.25),
-    ("plat_volcanic",    "src_seasons/p2_volcanic_03.png",        168, 0.5, 0.25),
-    ("plat_forest",      "src_seasons/p2_forest_01.png",          168, 0.5, 0.25),
-    ("plat_ruins",       "src_seasons/p2_ruins_02.png",           168, 0.5, 0.25),
-    ("plat_celestial",   "src_seasons/p2_celestial_01.png",       168, 0.5, 0.25),
-    ("plat_crystal2",    "src_seasons/p2_crystal_00.png",         168, 0.5, 0.25),
-    ("plat_cactus",      "incoming/plat_cactus.png",              168, 0.5, 0.25),
-    ("plat_obsidian",    "incoming/plat_obsidian.png",            168, 0.5, 0.25),
-    ("plat_canopy",      "incoming/plat_canopy.png",              168, 0.5, 0.25),
-    ("plat_column",      "incoming/plat_column.png",              168, 0.5, 0.25),
-    ("plat_waterfall2",  "incoming/plat_waterfall2.png",          168, 0.5, 0.25),
-    ("plat_portalring",  "incoming/plat_portalring.png",          168, 0.5, 0.25),
     ("treasure_chest",   "incoming/treasure_chest.png",            52, 0.5, 0.50),
     ("portal_disc",      "incoming/portal_disc.png",               56, 0.5, 0.50),
     ("gust_swirl",       "incoming/gust_swirl.png",                64, 0.5, 0.50),
@@ -620,8 +791,8 @@ def premultiply(im: Image.Image) -> Image.Image:
 
 
 def pack_atlas(sprites):
-    AW, AH = 1024, 1024
-    pad = 5
+    AW, AH = 2048, 2048
+    pad = 4
     atlas = Image.new("RGBA", (AW, AH), (0, 0, 0, 0))
     items = sorted(sprites.items(), key=lambda kv: -kv[1][0].height)
     x, y, row_h = pad, pad, 0
@@ -718,9 +889,38 @@ def build_font():
 
 
 if __name__ == "__main__":
+    from gen_pack_content import (
+        CHAR_SPECS,
+        build_extra_platforms,
+        build_52_characters,
+        build_104_cosmetics,
+    )
     sprites = build_sprites()
     sprites.update(build_cosmetics())
+    sprites.update(build_extra_platforms(svg_to_pil))
+    sprites.update(build_52_characters(svg_to_pil))
+    sprites.update(build_104_cosmetics(svg_to_pil))
     sprites.update(build_png_sprites())
     pack_atlas(sprites)
     build_paper()
     build_font()
+
+    # Emit src/generated_content.h for 52 characters & 104 cosmetics
+    src_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+    with open(os.path.join(src_dir, "generated_content.h"), "w") as gf:
+        gf.write("// Generated by tools/build_assets.py -- do not edit\n#pragma once\n\n")
+        gf.write(f"#define CHAR_COUNT {len(CHAR_SPECS)}\n")
+        gf.write("static const char *const GEN_CHAR_NAMES[CHAR_COUNT] = {\n")
+        for n, *_ in CHAR_SPECS:
+            gf.write(f'    "{n}",\n')
+        gf.write("};\n")
+        gf.write("static const char *const GEN_CHAR_SPR[CHAR_COUNT] = {\n")
+        for i in range(len(CHAR_SPECS)):
+            gf.write(f'    "char_{i:02d}",\n')
+        gf.write("};\n")
+        gf.write("#define GEN_COS_COUNT 104\n")
+        gf.write("static const char *const GEN_COS_SPR[GEN_COS_COUNT] = {\n")
+        for i in range(104):
+            gf.write(f'    "cos_{i:03d}",\n')
+        gf.write("};\n")
+    print("Generated src/generated_content.h (52 chars, 104 cosmetics)")
