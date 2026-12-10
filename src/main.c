@@ -1,0 +1,4524 @@
+/*
+ * Bounce Up Mobile — mugfx (vk_mobile + fg_mobile + android_app)
+ * Data-Oriented C architecture following mu_lib/AGENTS.md & dod-performance:
+ *   - Homogeneous dense SoA tables + O(1) swap-remove deletion (no active/type hot branches)
+ *   - Fixed 120 Hz simulation accumulator + render interpolation
+ *   - Explicit MU_RESTRICT / MU_ALIGN / mu_pcg32 / mu_time_now()
+ */
+
+#include "mu/mu_common.h"
+#include "mu/mu_macros.h"
+#include "mu/mu_math.h"
+#include "mu/mu_atlas.h"
+#include "mu/mu_pcg.h"
+#include "mu/mu_perf.h"
+
+#include "android_app.h"
+#include "pipeline_cache_file.h"
+#include "spirv.h"
+#include "audio.h"
+#ifdef MUGFX_DIAGNOSTICS
+#include "diagnostics.h"
+#endif
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TAG "bounceup"
+
+/* ============================================================
+ * CONSTANTS & FIXED-TIMESTEP CONTRACT
+ * ============================================================ */
+
+#define LOGICAL_W       400.0f
+#define GRAVITY         1900.0f
+#define BOUNCE_VY       -820.0f
+#define SPRING_VY       -1500.0f
+#define MAX_VX          520.0f
+#define BALL_R          15.0f
+
+#define SIM_HZ          120.0f
+#define SIM_DT          (1.0f / SIM_HZ)
+#define MAX_SIM_STEPS   8
+
+#define CAP_SOLID       64u
+#define CAP_MOVING      32u
+#define CAP_SPRING      24u
+#define CAP_CRUMBLE     32u
+
+#define CAP_ELEV        16u
+#define CAP_FLIP        16u
+#define CAP_RAIN        24u
+#define CAP_GEMS        48u
+#define CAP_POWER       16u
+#define CAP_PUFFS       128u
+#define CAP_SPARKS      192u
+#define CAP_RINGS       32u
+#define CAP_SHARDS      64u
+#define CAP_FLOATS      24u
+
+#define MAX_LIVES       3
+#define TRAIL_LEN       14u
+#define MAX_HIGHSCORES  5u
+
+#define MAX_SPRITE_VERTS 16384u
+#define MAX_QUAD_INDICES ((MAX_SPRITE_VERTS / 4u) * 6u)
+#define MAX_BLOB_VERTS   1024u
+
+#define SAVE_MAGIC      0x424F5531u
+
+/* ============================================================
+ * GPU ABI STRUCTS (matches shaders/bounce.slang)
+ * ============================================================ */
+
+typedef struct MU_ALIGN(16) FrameData {
+    float sky_top[4];
+    float sky_mid[4];
+    float sky_hor[4];
+    float hill_far[4];
+    float hill_near[4];
+    float cloud_col[4];
+    float params[4]; /* x: time, y: altitude_m, z: star_alpha, w: aurora_alpha */
+    float view[4];   /* x: world_w, y: world_h, z: cam_y, w: shake_y */
+    float screen[4]; /* x: sw, y: sh, z: scale, w: flash */
+} FrameData;
+
+typedef struct MU_ALIGN(16) SpriteVert {
+    float pos_uv[4];
+    float color[4];
+    float fx[4];
+    float extra[4];
+} SpriteVert;
+
+typedef struct MU_ALIGN(16) BlobVert {
+    float pos_uv[4];
+    float g_mode[4];
+    float col_top[4];
+    float col_bot[4];
+} BlobVert;
+
+PUSH(BouncePush,
+    float    view[4];
+    float    cam[4];
+    float    extra[4];
+    uint32_t u0;
+    uint32_t u1;
+    uint32_t u2;
+    uint32_t u3;
+);
+
+MU_STATIC_ASSERT(sizeof(FrameData)  == 9u * 16u, "FrameData ABI mismatch");
+MU_STATIC_ASSERT(sizeof(SpriteVert) == 4u * 16u, "SpriteVert ABI mismatch");
+MU_STATIC_ASSERT(sizeof(BlobVert)   == 4u * 16u, "BlobVert ABI mismatch");
+
+/* ============================================================
+ * ATLAS & FONT (Hot/Cold mu_atlas + Boot-Resolved SpriteId)
+ * ============================================================ */
+
+typedef enum SpriteId {
+    SPR_SOLID_A = 0,
+    SPR_SOLID_B,
+    SPR_MOVING,
+    SPR_CRUMBLE,
+    SPR_SPRING,
+    SPR_COIL,
+    SPR_SCAP,
+    SPR_SPROUT,
+    SPR_GEM,
+    SPR_CHILI,
+    SPR_PSHIELD,
+    SPR_BUBBLE,
+    SPR_HEART,
+    SPR_HEART0,
+    SPR_GLOW,
+    SPR_PUFF,
+    SPR_SPARK,
+    SPR_RING,
+    SPR_SHARD_A,
+    SPR_SHARD_B,
+    SPR_EYE_OPEN,
+    SPR_EYE_ANGRY,
+    SPR_EYE_BLINK,
+    SPR_EYE_HAPPY,
+    SPR_EYE_EFFORT,
+    SPR_CHEEK,
+    SPR_MOUTH_O,
+    SPR_MOUTH_SMILE,
+    SPR_ICO_SOUND_ON,
+    SPR_ICO_SOUND_OFF,
+    SPR_ICO_PAUSE,
+    SPR_ICO_PLAY,
+    /* Wearable cosmetics (Mochi Adventure sheet, row 6) */
+    SPR_COS_SCARF,
+    SPR_COS_GOGGLES,
+    SPR_COS_WIZHAT,
+    SPR_COS_FLOWER,
+    SPR_COS_EARMUFFS,
+    SPR_COS_HALO,
+    SPR_COS_WING_R,
+    SPR_COS_WING_L,
+    SPR_COS_BFLY,
+    SPR_COS_BACKPACK,
+    SPR_COS_STRAW,
+    SPR_COS_BEANIE,
+    SPR_COS_CAPE,
+    /* Wave-1/2 platforms, pickups & shop art (tools/build_assets.py PNG sprites) */
+    SPR_PLAT_SNOW,
+    SPR_PLAT_FROST,
+    SPR_PLAT_PHASE,
+    SPR_PLAT_PHASE_GHOST,
+    SPR_PLAT_ELEV,
+    SPR_PLAT_BELL,
+    SPR_PLAT_CRYSTAL,
+    SPR_PLAT_LAVA,
+    SPR_PLAT_CHEVRON,
+    SPR_STAR_BUMPER,
+    SPR_MAGNET,
+    SPR_COIN,
+    SPR_HAZARD_SHARD,
+    SPR_MOCHI_ROSE,
+    SPR_MOCHI_MINT,
+    SPR_MOCHI_LAVENDER,
+    SPR_PLAT_SPRING,
+    SPR_PLAT_AUTUMN,
+    SPR_PLAT_MONSOON,
+    SPR_PLAT_DESERT,
+    SPR_PLAT_VOLCANIC,
+    SPR_PLAT_FOREST,
+    SPR_PLAT_RUINS,
+    SPR_PLAT_CELESTIAL,
+    SPR_PLAT_CRYSTAL2,
+    SPR_PLAT_CACTUS,
+    SPR_PLAT_OBSIDIAN,
+    SPR_PLAT_CANOPY,
+    SPR_PLAT_COLUMN,
+    SPR_PLAT_WATERFALL2,
+    SPR_PLAT_PORTALRING,
+    SPR_CHEST,
+    SPR_PORTAL,
+    SPR_GUST,
+    SPR_MOON,
+    SPR_COUNT
+} SpriteId;
+
+typedef struct Assets {
+    Image    atlas_img;
+    Image    paper_img;
+    Image    font_img;
+    mu_atlas atlas;
+    mu_font  font;
+    uint16_t spr[SPR_COUNT];
+} Assets;
+
+MU_INLINE const mu_sprite_rect *spr_rect(const Assets *as, SpriteId id) {
+    return mu_atlas_rect(&as->atlas, as->spr[id]);
+}
+
+/* ============================================================
+ * WEARABLE COSMETICS (paper-doll slots over the soft-body hero)
+ * ============================================================ */
+
+typedef enum CosSlot {
+    COS_SLOT_HEAD = 0,
+    COS_SLOT_BACK,
+    COS_SLOT_FACE,
+    COS_SLOT_NECK,
+    COS_SLOT_COUNT
+} CosSlot;
+
+typedef enum CosItem {
+    COS_NONE = 0,
+    COS_SCARF,
+    COS_GOGGLES,
+    COS_WIZHAT,
+    COS_FLOWER,
+    COS_EARMUFFS,
+    COS_HALO,
+    COS_WINGS,
+    COS_BFLY,
+    COS_BACKPACK,
+    COS_STRAW,
+    COS_BEANIE,
+    COS_CAPE,
+    COS_ITEM_COUNT
+} CosItem;
+
+typedef enum CosStat {
+    COS_STAT_ALT_RUN = 0,   /* metres reached in the current run */
+    COS_STAT_GEMS_TOTAL,    /* lifetime gems */
+    COS_STAT_CHILIS_TOTAL,  /* lifetime chilis */
+    COS_STAT_RUNS,          /* completed runs */
+    COS_STAT_RESCUES,       /* falls saved by a shield */
+    COS_STAT_GEMS_RUN,      /* gems in the current run */
+    COS_STAT_BESTS,         /* times the top score was beaten */
+    COS_STAT_COUNT
+} CosStat;
+
+typedef struct CosmeticDef {
+    SpriteId  spr_a, spr_b;
+    CosSlot   slot;
+    CosStat   stat;
+    int32_t   goal;
+    const char *label;
+    float ox, oy;                       /* offset from hero center in BALL_R units */
+    float w, h;                         /* drawn size in logical units */
+    float ax, ay;                       /* anchor on sprite A */
+    float ox2, oy2, w2, h2, ax2, ay2;   /* sprite B (wing pair) */
+    float rot;                          /* base rotation */
+} CosmeticDef;
+
+static const CosmeticDef COS_DEFS[COS_ITEM_COUNT] = {
+    [COS_NONE] = { .spr_a = SPR_COUNT, .spr_b = SPR_COUNT, .label = "NONE" },
+
+    [COS_SCARF] = {
+        .spr_a = SPR_COS_SCARF, .spr_b = SPR_COUNT, .slot = COS_SLOT_NECK,
+        .stat = COS_STAT_ALT_RUN, .goal = 1000, .label = "SCARF",
+        .ox = 0.0f, .oy = 0.48f, .w = 34.0f, .h = 15.0f, .ax = 0.5f, .ay = 0.35f,
+    },
+    [COS_GOGGLES] = {
+        .spr_a = SPR_COS_GOGGLES, .spr_b = SPR_COUNT, .slot = COS_SLOT_FACE,
+        .stat = COS_STAT_GEMS_TOTAL, .goal = 100, .label = "GOGGLES",
+        .ox = 0.0f, .oy = -0.12f, .w = 31.0f, .h = 14.0f, .ax = 0.5f, .ay = 0.5f,
+    },
+    [COS_WIZHAT] = {
+        .spr_a = SPR_COS_WIZHAT, .spr_b = SPR_COUNT, .slot = COS_SLOT_HEAD,
+        .stat = COS_STAT_CHILIS_TOTAL, .goal = 10, .label = "WIZARD",
+        .ox = 0.0f, .oy = -0.82f, .w = 35.0f, .h = 25.0f, .ax = 0.5f, .ay = 0.90f,
+    },
+    [COS_FLOWER] = {
+        .spr_a = SPR_COS_FLOWER, .spr_b = SPR_COUNT, .slot = COS_SLOT_HEAD,
+        .stat = COS_STAT_ALT_RUN, .goal = 2000, .label = "FLOWERS",
+        .ox = 0.0f, .oy = -0.74f, .w = 33.0f, .h = 16.0f, .ax = 0.5f, .ay = 0.72f,
+    },
+    [COS_EARMUFFS] = {
+        .spr_a = SPR_COS_EARMUFFS, .spr_b = SPR_COUNT, .slot = COS_SLOT_HEAD,
+        .stat = COS_STAT_RUNS, .goal = 10, .label = "EARMUFFS",
+        .ox = 0.0f, .oy = -0.75f, .w = 34.0f, .h = 22.0f, .ax = 0.5f, .ay = 0.74f,
+    },
+    [COS_HALO] = {
+        .spr_a = SPR_COS_HALO, .spr_b = SPR_COUNT, .slot = COS_SLOT_HEAD,
+        .stat = COS_STAT_RESCUES, .goal = 1, .label = "HALO",
+        .ox = 0.0f, .oy = -1.48f, .w = 30.0f, .h = 11.0f, .ax = 0.5f, .ay = 0.5f,
+    },
+[COS_WINGS] = {
+    .spr_a = SPR_COS_WING_L,  
+    .spr_b = SPR_COS_WING_R,
+    .slot = COS_SLOT_BACK,
+
+    .stat = COS_STAT_RESCUES,
+    .goal = 3,
+    .label = "WINGS",
+
+    // Keep original positions
+    .ox =  0.92f,
+    .oy = -0.06f,
+    .w = 21.0f,
+    .h = 19.0f,
+    .ax = 0.12f,
+    .ay = 0.55f,
+
+    .ox2 = -0.92f,
+    .oy2 = -0.06f,
+    .w2 = 21.0f,
+    .h2 = 19.0f,
+    .ax2 = 0.88f,
+    .ay2 = 0.55f,
+},
+
+
+
+    [COS_BFLY] = {
+        .spr_a = SPR_COS_BFLY, .spr_b = SPR_COUNT, .slot = COS_SLOT_BACK,
+        .stat = COS_STAT_GEMS_RUN, .goal = 30, .label = "BUTTERFLY",
+        .ox = 0.0f, .oy = -0.06f, .w = 39.0f, .h = 25.0f, .ax = 0.5f, .ay = 0.5f,
+    },
+    [COS_BACKPACK] = {
+        .spr_a = SPR_COS_BACKPACK, .spr_b = SPR_COUNT, .slot = COS_SLOT_BACK,
+        .stat = COS_STAT_GEMS_TOTAL, .goal = 500, .label = "PACK",
+        .ox = 0.0f, .oy = 0.52f, .w = 24.0f, .h = 20.0f, .ax = 0.5f, .ay = 0.5f,
+    },
+    [COS_STRAW] = {
+        .spr_a = SPR_COS_STRAW, .spr_b = SPR_COUNT, .slot = COS_SLOT_HEAD,
+        .stat = COS_STAT_BESTS, .goal = 3, .label = "SUN HAT",
+        .ox = 0.0f, .oy = -0.80f, .w = 39.0f, .h = 26.0f, .ax = 0.5f, .ay = 0.85f,
+    },
+    [COS_BEANIE] = {
+        .spr_a = SPR_COS_BEANIE, .spr_b = SPR_COUNT, .slot = COS_SLOT_HEAD,
+        .stat = COS_STAT_RUNS, .goal = 25, .label = "BEANIE",
+        .ox = 0.0f, .oy = -0.80f, .w = 31.0f, .h = 22.0f, .ax = 0.5f, .ay = 0.88f,
+    },
+    [COS_CAPE] = {
+        .spr_a = SPR_COS_CAPE, .spr_b = SPR_COUNT, .slot = COS_SLOT_BACK,
+        .stat = COS_STAT_ALT_RUN, .goal = 3000, .label = "CAPE",
+        .ox = 0.0f, .oy = 0.12f, .w = 30.0f, .h = 32.0f, .ax = 0.5f, .ay = 0.08f,
+    },
+};
+
+static const uint8_t COS_SLOT_ITEMS[COS_SLOT_COUNT][8] = {
+    [COS_SLOT_HEAD] = { COS_NONE, COS_WIZHAT, COS_FLOWER, COS_EARMUFFS, COS_HALO, COS_STRAW, COS_BEANIE },
+    [COS_SLOT_BACK] = { COS_NONE, COS_WINGS, COS_BFLY, COS_BACKPACK, COS_CAPE },
+    [COS_SLOT_FACE] = { COS_NONE, COS_GOGGLES },
+    [COS_SLOT_NECK] = { COS_NONE, COS_SCARF },
+};
+static const uint8_t COS_SLOT_COUNTS[COS_SLOT_COUNT] = { 7, 5, 2, 2 };
+static const char *const COS_SLOT_LABELS[COS_SLOT_COUNT] = { "HAT", "BACK", "FACE", "NECK" };
+
+/* ============================================================
+ * DATA-ORIENTED WORLD TABLES (SoA, existence-only, swap-remove)
+ * ============================================================ */
+
+typedef enum GameMode {
+    MODE_START = 0,
+    MODE_PLAYING,
+    MODE_PAUSED,
+    MODE_GAMEOVER
+} GameMode;
+
+/* Shared dense SoA header view (passed as explicit non-aliasing column slices) */
+typedef struct PlatCols {
+    float    * MU_RESTRICT x;
+    float    * MU_RESTRICT y;
+    float    * MU_RESTRICT w;
+    float    * MU_RESTRICT dip;
+    float    * MU_RESTRICT dip_v;
+    float    * MU_RESTRICT tilt;
+    float    * MU_RESTRICT tilt_v;
+    float    * MU_RESTRICT hit_flash;
+    uint32_t * MU_RESTRICT count;
+    uint32_t               cap;
+} PlatCols;
+
+typedef struct SolidPlats {
+    MU_ALIGN(16) float   x[CAP_SOLID];
+    MU_ALIGN(16) float   y[CAP_SOLID];
+    MU_ALIGN(16) float   w[CAP_SOLID];
+    MU_ALIGN(16) float   dip[CAP_SOLID];
+    MU_ALIGN(16) float   dip_v[CAP_SOLID];
+    MU_ALIGN(16) float   tilt[CAP_SOLID];
+    MU_ALIGN(16) float   tilt_v[CAP_SOLID];
+    MU_ALIGN(16) float   hit_flash[CAP_SOLID];
+    /* variant: 0/1 moss, 2 snow, 3 frost, 4 phase, 5 crystal, 6 chevron(conveyor) */
+    uint8_t              variant[CAP_SOLID];
+    MU_ALIGN(16) float   base_y[CAP_SOLID];  /* phase tiles: true y (y[] hidden in ghost) */
+    MU_ALIGN(16) float   phase[CAP_SOLID];   /* phase tiles: cycle timer */
+    uint32_t             count;
+} SolidPlats;
+
+typedef struct MovingPlats {
+    MU_ALIGN(16) float   x[CAP_MOVING];
+    MU_ALIGN(16) float   y[CAP_MOVING];
+    MU_ALIGN(16) float   w[CAP_MOVING];
+    MU_ALIGN(16) float   dip[CAP_MOVING];
+    MU_ALIGN(16) float   dip_v[CAP_MOVING];
+    MU_ALIGN(16) float   tilt[CAP_MOVING];
+    MU_ALIGN(16) float   tilt_v[CAP_MOVING];
+    MU_ALIGN(16) float   hit_flash[CAP_MOVING];
+    MU_ALIGN(16) float   dir[CAP_MOVING];
+    MU_ALIGN(16) float   speed[CAP_MOVING];
+    uint32_t             count;
+} MovingPlats;
+
+typedef struct SpringPlats {
+    MU_ALIGN(16) float   x[CAP_SPRING];
+    MU_ALIGN(16) float   y[CAP_SPRING];
+    MU_ALIGN(16) float   w[CAP_SPRING];
+    MU_ALIGN(16) float   dip[CAP_SPRING];
+    MU_ALIGN(16) float   dip_v[CAP_SPRING];
+    MU_ALIGN(16) float   tilt[CAP_SPRING];
+    MU_ALIGN(16) float   tilt_v[CAP_SPRING];
+    MU_ALIGN(16) float   hit_flash[CAP_SPRING];
+    MU_ALIGN(16) float   anim[CAP_SPRING];
+    uint8_t              variant[CAP_SPRING]; /* 0 = spring, 1 = bell pad */
+    uint32_t             count;
+} SpringPlats;
+
+typedef struct CrumblePlats {
+    MU_ALIGN(16) float   x[CAP_CRUMBLE];
+    MU_ALIGN(16) float   y[CAP_CRUMBLE];
+    MU_ALIGN(16) float   w[CAP_CRUMBLE];
+    MU_ALIGN(16) float   dip[CAP_CRUMBLE];
+    MU_ALIGN(16) float   dip_v[CAP_CRUMBLE];
+    MU_ALIGN(16) float   tilt[CAP_CRUMBLE];
+    MU_ALIGN(16) float   tilt_v[CAP_CRUMBLE];
+    MU_ALIGN(16) float   hit_flash[CAP_CRUMBLE];
+    uint32_t             count;
+} CrumblePlats;
+
+typedef struct ElevPlats {
+    MU_ALIGN(16) float   x[CAP_ELEV];
+    MU_ALIGN(16) float   y[CAP_ELEV];
+    MU_ALIGN(16) float   w[CAP_ELEV];
+    MU_ALIGN(16) float   dip[CAP_ELEV];
+    MU_ALIGN(16) float   dip_v[CAP_ELEV];
+    MU_ALIGN(16) float   tilt[CAP_ELEV];
+    MU_ALIGN(16) float   tilt_v[CAP_ELEV];
+    MU_ALIGN(16) float   hit_flash[CAP_ELEV];
+    MU_ALIGN(16) float   base_y[CAP_ELEV];
+    MU_ALIGN(16) float   phase[CAP_ELEV];
+    MU_ALIGN(16) float   amp[CAP_ELEV];
+    MU_ALIGN(16) float   speed[CAP_ELEV];
+    uint32_t             count;
+} ElevPlats;
+
+typedef struct FlipPlats {
+    MU_ALIGN(16) float   x[CAP_FLIP];
+    MU_ALIGN(16) float   y[CAP_FLIP];
+    MU_ALIGN(16) float   w[CAP_FLIP];
+    MU_ALIGN(16) float   dip[CAP_FLIP];
+    MU_ALIGN(16) float   dip_v[CAP_FLIP];
+    MU_ALIGN(16) float   tilt[CAP_FLIP];
+    MU_ALIGN(16) float   tilt_v[CAP_FLIP];
+    MU_ALIGN(16) float   hit_flash[CAP_FLIP];
+    MU_ALIGN(16) float   base_y[CAP_FLIP];
+    MU_ALIGN(16) float   phase[CAP_FLIP];
+    uint32_t             count;
+} FlipPlats;
+
+typedef struct HazTable {
+    MU_ALIGN(16) float x[CAP_RAIN];
+    MU_ALIGN(16) float y[CAP_RAIN];
+    MU_ALIGN(16) float vy[CAP_RAIN];
+    uint32_t           count;
+} HazTable;
+
+typedef struct PickupCols {
+    float    * MU_RESTRICT x;
+    float    * MU_RESTRICT y;
+    float    * MU_RESTRICT bob;
+    uint32_t * MU_RESTRICT count;
+    uint32_t               cap;
+} PickupCols;
+
+typedef struct GemTable {
+    MU_ALIGN(16) float x[CAP_GEMS];
+    MU_ALIGN(16) float y[CAP_GEMS];
+    MU_ALIGN(16) float bob[CAP_GEMS];
+    uint32_t           count;
+} GemTable;
+
+typedef struct PowerupTable {
+    MU_ALIGN(16) float x[CAP_POWER];
+    MU_ALIGN(16) float y[CAP_POWER];
+    MU_ALIGN(16) float bob[CAP_POWER];
+    uint32_t           count;
+} PowerupTable;
+
+typedef struct KinPartCols {
+    float    * MU_RESTRICT x;
+    float    * MU_RESTRICT y;
+    float    * MU_RESTRICT vx;
+    float    * MU_RESTRICT vy;
+    float    * MU_RESTRICT rot;
+    float    * MU_RESTRICT vrot;
+    float    * MU_RESTRICT life;
+    float    * MU_RESTRICT inv_max_life;
+    float    * MU_RESTRICT size;
+    float    * MU_RESTRICT gravity;
+    float    * MU_RESTRICT r;
+    float    * MU_RESTRICT g;
+    float    * MU_RESTRICT b;
+    float    * MU_RESTRICT a;
+    uint8_t  * MU_RESTRICT variant;
+    uint32_t * MU_RESTRICT count;
+    uint32_t               cap;
+} KinPartCols;
+
+#define DEFINE_KIN_PART_TABLE(Name, Cap)   \
+    typedef struct Name {                  \
+        MU_ALIGN(16) float x[Cap];         \
+        MU_ALIGN(16) float y[Cap];         \
+        MU_ALIGN(16) float vx[Cap];        \
+        MU_ALIGN(16) float vy[Cap];        \
+        MU_ALIGN(16) float rot[Cap];       \
+        MU_ALIGN(16) float vrot[Cap];      \
+        MU_ALIGN(16) float life[Cap];      \
+        MU_ALIGN(16) float inv_max_life[Cap]; \
+        MU_ALIGN(16) float size[Cap];      \
+        MU_ALIGN(16) float gravity[Cap];   \
+        MU_ALIGN(16) float r[Cap];         \
+        MU_ALIGN(16) float g[Cap];         \
+        MU_ALIGN(16) float b[Cap];         \
+        MU_ALIGN(16) float a[Cap];         \
+        uint8_t            variant[Cap];   \
+        uint32_t           count;          \
+    } Name
+
+DEFINE_KIN_PART_TABLE(PuffTable,  CAP_PUFFS);
+DEFINE_KIN_PART_TABLE(SparkTable, CAP_SPARKS);
+DEFINE_KIN_PART_TABLE(ShardTable, CAP_SHARDS);
+
+typedef struct RingTable {
+    MU_ALIGN(16) float x[CAP_RINGS];
+    MU_ALIGN(16) float y[CAP_RINGS];
+    MU_ALIGN(16) float size[CAP_RINGS];
+    MU_ALIGN(16) float life[CAP_RINGS];
+    MU_ALIGN(16) float inv_max_life[CAP_RINGS];
+    MU_ALIGN(16) float r[CAP_RINGS];
+    MU_ALIGN(16) float g[CAP_RINGS];
+    MU_ALIGN(16) float b[CAP_RINGS];
+    MU_ALIGN(16) float a[CAP_RINGS];
+    uint32_t           count;
+} RingTable;
+
+typedef struct FloatTable {
+    MU_ALIGN(16) float x[CAP_FLOATS];
+    MU_ALIGN(16) float y[CAP_FLOATS];
+    MU_ALIGN(16) float life[CAP_FLOATS];
+    MU_ALIGN(16) float inv_max_life[CAP_FLOATS];
+    MU_ALIGN(16) float scale[CAP_FLOATS];
+    MU_ALIGN(16) float r[CAP_FLOATS];
+    MU_ALIGN(16) float g[CAP_FLOATS];
+    MU_ALIGN(16) float b[CAP_FLOATS];
+    char               text[CAP_FLOATS][24];
+    uint32_t           count;
+} FloatTable;
+
+typedef struct HighScore {
+    int32_t score;
+    int32_t alt_m;
+} HighScore;
+
+#define SAVE_FLAG_MUTED   (1u << 0)
+#define SAVE_FLAG_NO_WRAP (1u << 1)
+#define SAVE_FLAG_TUTORIAL_DONE (1u << 2)
+
+typedef struct SaveData {
+    uint32_t  magic;
+    uint32_t  flags;
+    uint32_t  count;
+    HighScore scores[MAX_HIGHSCORES];
+    /* Appended after v1 (52 bytes) so old saves still load. */
+    uint32_t  unlocked;                 /* bit (1u << (CosItem - 1)) */
+    uint8_t   equipped[COS_SLOT_COUNT]; /* CosItem id per slot */
+    uint8_t   pad[2];
+    uint32_t  stat_runs;
+    uint32_t  stat_gems;
+    uint32_t  stat_chilis;
+    uint32_t  stat_rescues;
+    uint32_t  stat_bests;
+    /* Appended shop fields (old saves load as zero). */
+    uint32_t  coins;
+    uint8_t   tint_owned;               /* bit per MochiTint */
+    uint8_t   mochi_tint;               /* equipped MochiTint */
+    uint8_t   pad2[2];
+} SaveData;
+
+#define SAVE_V1_BYTES 52u
+MU_STATIC_ASSERT(sizeof(SaveData) == 92u, "SaveData ABI layout changed");
+
+typedef struct Rect {
+    float x, y, w, h;
+} Rect;
+
+typedef struct GameWorld {
+    GameMode mode;
+    float    scale;
+    float    logical_h;
+    float    sim_accum;
+
+    // Hero orb + render interpolation snapshot
+    float    bx, by, vx, vy;
+    float    prev_bx, prev_by;
+    float    squash_x, squash_y;
+    float    spin;
+    float    sprout_ang, sprout_ang_v;
+    float    happy_t;
+    float    blink_t;
+    float    trail_x[TRAIL_LEN];
+    float    trail_y[TRAIL_LEN];
+    uint32_t trail_n;
+
+    // Camera & scoring
+    float    camera_y, prev_camera_y;
+    float    max_height;
+    int32_t  score;
+    int32_t  gem_score;
+    int32_t  bonus_score;
+    int32_t  combo;
+    float    last_plat_y;
+    float    next_plat_y;
+    float    safe_x;
+    float    score_pop;
+
+    // Powerups, lifelines & juice
+    float    frost_t;
+    float    magnet_t;
+    int32_t  magnet_cd;
+    int32_t  moon_cd;
+    int32_t  run_coins;
+    float    rain_t;
+    float    rain_wait;
+    float    rain_spawn_t;
+    uint8_t  rain_kind;
+    float    ambient_t;
+    float    wind_t;
+    bool     shop_open;
+    float    angry_t;
+    int32_t  angry_cd;
+    float    angry_fx_t;
+    float    shield_t;
+    int32_t  shield_cd;
+    int32_t  lives;
+    int32_t  life_cd;
+    float    life_invuln_t;
+    float    life_pop_t;
+    float    shake_mag;
+    float    shake_x, shake_y;
+    float    flash;
+    float    bloom_boost;
+    float    streak_spark_t;
+    float    wrap_fx_t;
+    float    wrap_fx_y;
+    float    time;
+    float    gameover_t;
+    float    display_score;
+    float    touch_hint_a;
+    bool     tut_open;
+    bool     is_new_best;
+    bool     passed_best;
+    int32_t  zone_stage;
+    int32_t  season_stage;
+    int32_t  mile_stage;
+    int32_t  asc_stage;
+    int32_t  sp_cd;
+    int32_t  sp_left;
+    int32_t  sp_counter;
+    uint8_t  sp_kind;
+    uint8_t  event_idx;
+    float    moon_t;
+    float    gust_t;
+    float    gust_dir;
+    float    banner_t;
+    uint8_t  banner_kind;
+    char     banner_text[32];
+
+    /* Run-scoped cosmetic progress (committed to SaveData at game over) */
+    int32_t  run_gems, run_chilis, run_rescues;
+    char     unlock_note[40];
+
+    // Touch input state
+    int32_t  steer_id;
+    float    touch_x;
+    bool     has_touch;
+    int32_t  pressed_btn;
+
+    // Dense homogeneous entity tables
+    SolidPlats   solid;
+    MovingPlats  moving;
+    SpringPlats  spring;
+    CrumblePlats crumble;
+
+    ElevPlats    elev;
+    FlipPlats    flip;
+    HazTable     hazards;
+
+    GemTable     gems;
+    PowerupTable chilis;
+    PowerupTable shields;
+    PowerupTable hearts;
+    PowerupTable magnets;
+    PowerupTable coins_tbl;
+    PowerupTable bumps;
+    PowerupTable chests;
+    PowerupTable portals;
+    PowerupTable moons;
+
+    PuffTable    puffs;
+    SparkTable   sparks;
+    ShardTable   shards;
+    RingTable    rings;
+    FloatTable   floats;
+
+    mu_pcg32 rng;
+    SaveData save;
+
+#ifdef MUGFX_DIAGNOSTICS
+    bool     dbg_open;
+    bool     dbg_god;
+    float    dbg_fps;
+    uint32_t dbg_sim_us;
+    float    dbg_refresh_hz;
+    float    dbg_margin_ms;
+    uint64_t dbg_misses;
+    uint32_t dbg_rot_deg;
+    bool     dbg_dt_valid;
+#endif
+} GameWorld;
+
+typedef struct GpuRes {
+    ShaderId  vs_screen, fs_sky, vs_sprite, fs_sprite, vs_blob, fs_blob, fs_bloom_pre, fs_comp;
+    Pipe      pipe_sky, pipe_sprite, pipe_sprite_add, pipe_blob, pipe_bloom_pre, pipe_comp, pipe_ui;
+    Format    swap_fmt;
+    Sampler   samp_lin, samp_rep;
+    Buffer    quad_idx_buf;
+    Buffer    frame_bufs[3];
+    uint8_t  *frame_ptrs[3];
+    Assets    assets;
+    bool      ready;
+} GpuRes;
+
+/* ============================================================
+ * SMALL INLINE HELPERS & PERSISTENCE
+ * ============================================================ */
+
+MU_INLINE bool save_muted(const SaveData *sd) { return (sd->flags & SAVE_FLAG_MUTED) != 0u; }
+MU_INLINE bool save_wrap(const SaveData *sd)  { return (sd->flags & SAVE_FLAG_NO_WRAP) == 0u; }
+MU_INLINE bool save_tutorial_done(const SaveData *sd) { return (sd->flags & SAVE_FLAG_TUTORIAL_DONE) != 0u; }
+
+MU_INLINE float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+MU_INLINE float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+
+MU_INLINE void lerp_rgb(const float a[3], const float b[3], float t, float out[4]) {
+    out[0] = lerpf(a[0], b[0], t);
+    out[1] = lerpf(a[1], b[1], t);
+    out[2] = lerpf(a[2], b[2], t);
+    out[3] = 1.0f;
+}
+
+MU_INLINE bool pt_in_rect(float x, float y, Rect r) {
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+MU_INLINE float rng_f(GameWorld *w) {
+    return (float)(mu_pcg32_next_u32(&w->rng) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+MU_INLINE void add_shake(GameWorld *w, float amt) {
+    w->shake_mag = fminf(16.0f, w->shake_mag + amt);
+}
+
+/* Column view constructors (compile away cleanly, prevent duplication across 4 platform tables) */
+MU_INLINE PlatCols cols_solid(SolidPlats *p) {
+    return (PlatCols){ p->x, p->y, p->w, p->dip, p->dip_v, p->tilt, p->tilt_v, p->hit_flash, &p->count, CAP_SOLID };
+}
+MU_INLINE PlatCols cols_moving(MovingPlats *p) {
+    return (PlatCols){ p->x, p->y, p->w, p->dip, p->dip_v, p->tilt, p->tilt_v, p->hit_flash, &p->count, CAP_MOVING };
+}
+MU_INLINE PlatCols cols_spring(SpringPlats *p) {
+    return (PlatCols){ p->x, p->y, p->w, p->dip, p->dip_v, p->tilt, p->tilt_v, p->hit_flash, &p->count, CAP_SPRING };
+}
+MU_INLINE PlatCols cols_crumble(CrumblePlats *p) {
+    return (PlatCols){ p->x, p->y, p->w, p->dip, p->dip_v, p->tilt, p->tilt_v, p->hit_flash, &p->count, CAP_CRUMBLE };
+}
+MU_INLINE PlatCols cols_elev(ElevPlats *p) {
+    return (PlatCols){ p->x, p->y, p->w, p->dip, p->dip_v, p->tilt, p->tilt_v, p->hit_flash, &p->count, CAP_ELEV };
+}
+MU_INLINE PlatCols cols_flip(FlipPlats *p) {
+    return (PlatCols){ p->x, p->y, p->w, p->dip, p->dip_v, p->tilt, p->tilt_v, p->hit_flash, &p->count, CAP_FLIP };
+}
+MU_INLINE PickupCols cols_gems(GemTable *g)       { return (PickupCols){ g->x, g->y, g->bob, &g->count, CAP_GEMS }; }
+MU_INLINE PickupCols cols_power(PowerupTable *p) { return (PickupCols){ p->x, p->y, p->bob, &p->count, CAP_POWER }; }
+
+#define KIN_COLS(tbl, cap_val) \
+    (KinPartCols){ (tbl)->x, (tbl)->y, (tbl)->vx, (tbl)->vy, (tbl)->rot, (tbl)->vrot, \
+                   (tbl)->life, (tbl)->inv_max_life, (tbl)->size, (tbl)->gravity,      \
+                   (tbl)->r, (tbl)->g, (tbl)->b, (tbl)->a, (tbl)->variant, &(tbl)->count, (cap_val) }
+
+static void save_load(struct android_app *native, SaveData *sd) {
+    memset(sd, 0, sizeof *sd);
+    sd->magic = SAVE_MAGIC;
+    char path[512];
+    if (MU_UNLIKELY(!app_data_path(native, "bounceup_save.bin", path, sizeof path))) return;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    SaveData tmp;
+    memset(&tmp, 0, sizeof tmp);
+    size_t got = fread(&tmp, 1, sizeof tmp, f);
+    /* Accept v1 (52-byte) saves: the appended cosmetic fields stay zeroed. */
+    if (got >= 12u && tmp.magic == SAVE_MAGIC && tmp.count <= MAX_HIGHSCORES &&
+        got >= 12u + (size_t)tmp.count * sizeof(HighScore)) {
+        if (got < SAVE_V1_BYTES) got = SAVE_V1_BYTES;
+        *sd = tmp;
+    }
+    fclose(f);
+
+    for (uint32_t s = 0; s < COS_SLOT_COUNT; s++) {
+        uint8_t it = sd->equipped[s];
+        if (it >= COS_ITEM_COUNT || COS_DEFS[it].slot != (CosSlot)s) sd->equipped[s] = COS_NONE;
+    }
+    /* Veteran saves (pre-tutorial installs) skip the first-run tutorial. */
+    if (!save_tutorial_done(sd) && (sd->count > 0u || sd->stat_runs > 0u)) {
+        sd->flags |= SAVE_FLAG_TUTORIAL_DONE;
+    }
+    sd->tint_owned |= 1u; /* cream tint (0) is always owned */
+    if (sd->mochi_tint > 3u || !(sd->tint_owned & (1u << sd->mochi_tint))) sd->mochi_tint = 0;
+}
+
+MU_NOINLINE __attribute__((cold))
+static void save_write(struct android_app *native, const SaveData *sd) {
+    char path[512];
+    if (MU_UNLIKELY(!app_data_path(native, "bounceup_save.bin", path, sizeof path))) return;
+    FILE *f = fopen(path, "wb");
+    if (MU_UNLIKELY(!f)) return;
+    fwrite(sd, sizeof *sd, 1, f);
+    fclose(f);
+}
+
+static void save_record_score(struct android_app *native, SaveData *sd, int32_t score, int32_t alt_m, bool *out_new_best) {
+    int32_t prev_best = (sd->count > 0) ? sd->scores[0].score : 0;
+    *out_new_best = (score > prev_best && score > 0);
+    if (score <= 0) return;
+
+    HighScore list[MAX_HIGHSCORES + 1u];
+    uint32_t n = MU_MIN(sd->count, MAX_HIGHSCORES);
+    for (uint32_t i = 0; i < n; i++) list[i] = sd->scores[i];
+    list[n++] = (HighScore){ .score = score, .alt_m = alt_m };
+
+    for (uint32_t i = 0; i < n; i++) {
+        for (uint32_t j = i + 1; j < n; j++) {
+            if (list[j].score > list[i].score) MU_SWAP(HighScore, list[i], list[j]);
+        }
+    }
+    sd->count = MU_MIN(n, MAX_HIGHSCORES);
+    for (uint32_t i = 0; i < sd->count; i++) sd->scores[i] = list[i];
+    save_write(native, sd);
+}
+
+/* ============================================================
+ * COSMETIC UNLOCKS & EQUIP CYCLING
+ * ============================================================ */
+
+MU_INLINE bool cosmetic_is_unlocked(const SaveData *sd, CosItem it) {
+#ifdef MUGFX_DIAGNOSTICS
+    (void)sd;
+    return it > COS_NONE && it < COS_ITEM_COUNT;
+#else
+    return it > COS_NONE && it < COS_ITEM_COUNT &&
+           (sd->unlocked & (1u << ((uint32_t)it - 1u))) != 0u;
+#endif
+}
+
+static int32_t cosmetic_stat_now(const GameWorld *w, CosStat st) {
+    switch (st) {
+        case COS_STAT_ALT_RUN:      return (int32_t)(w->max_height / 10.0f);
+        case COS_STAT_GEMS_TOTAL:   return (int32_t)w->save.stat_gems + w->run_gems;
+        case COS_STAT_CHILIS_TOTAL: return (int32_t)w->save.stat_chilis + w->run_chilis;
+        case COS_STAT_RUNS:         return (int32_t)w->save.stat_runs;
+        case COS_STAT_RESCUES:      return (int32_t)w->save.stat_rescues + w->run_rescues;
+        case COS_STAT_GEMS_RUN:     return w->run_gems;
+        case COS_STAT_BESTS:        return (int32_t)w->save.stat_bests;
+        default:                    return 0;
+    }
+}
+
+static uint32_t cosmetic_check_unlocks(GameWorld *w, struct android_app *native) {
+    uint32_t newly = 0u;
+    for (uint32_t i = (uint32_t)COS_NONE + 1u; i < (uint32_t)COS_ITEM_COUNT; i++) {
+        if (cosmetic_is_unlocked(&w->save, (CosItem)i)) continue;
+        if (cosmetic_stat_now(w, COS_DEFS[i].stat) < COS_DEFS[i].goal) continue;
+
+        w->save.unlocked |= 1u << (i - 1u);
+        newly |= 1u << (i - 1u);
+        if (w->mode == MODE_GAMEOVER) {
+            if (w->unlock_note[0] == '\0') {
+                snprintf(w->unlock_note, sizeof w->unlock_note, "NEW: %s", COS_DEFS[i].label);
+            }
+        } else if (w->banner_t < 0.25f) {
+            w->banner_t = 2.2f;
+            w->banner_kind = 0;
+            snprintf(w->banner_text, sizeof w->banner_text, "UNLOCKED %s", COS_DEFS[i].label);
+        }
+    }
+    if (newly != 0u) save_write(native, &w->save);
+    return newly;
+}
+
+static void cosmetic_commit_run(GameWorld *w, struct android_app *native) {
+    if (w->is_new_best) w->save.stat_bests++;
+    w->save.stat_runs++;
+    w->save.stat_gems   += (uint32_t)MU_MAX(w->run_gems, 0);
+    w->save.stat_chilis += (uint32_t)MU_MAX(w->run_chilis, 0);
+    w->save.stat_rescues += (uint32_t)MU_MAX(w->run_rescues, 0);
+    w->save.coins += (uint32_t)MU_MAX(w->run_coins, 0);
+    w->run_coins = 0;
+    w->run_gems = 0; w->run_chilis = 0; w->run_rescues = 0;
+    save_write(native, &w->save);
+    (void)cosmetic_check_unlocks(w, native);
+}
+
+static void cosmetic_cycle(GameWorld *w, CosSlot slot, struct android_app *native) {
+    const uint8_t *items = COS_SLOT_ITEMS[slot];
+    uint32_t n = COS_SLOT_COUNTS[slot];
+    uint32_t cur = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        if (items[i] == w->save.equipped[slot]) { cur = i; break; }
+    }
+    for (uint32_t k = 1; k < n; k++) {
+        uint8_t cand = items[(cur + k) % n];
+        if (cand == COS_NONE || cosmetic_is_unlocked(&w->save, (CosItem)cand)) {
+            w->save.equipped[slot] = cand;
+            save_write(native, &w->save);
+            return;
+        }
+    }
+}
+
+#define SHOP_TINT_PRICE 150u
+#define SHOP_COS_PRICE(it) (60u + 40u * (uint32_t)(it))
+
+/* i-th still-locked cosmetic offered in the shop, or -1. */
+static int32_t shop_featured_item(const SaveData *sd, int32_t idx) {
+    int32_t n = 0;
+    for (uint32_t i = (uint32_t)COS_NONE + 1u; i < (uint32_t)COS_ITEM_COUNT; i++) {
+        if (cosmetic_is_unlocked(sd, (CosItem)i)) continue;
+        if (n == idx) return (int32_t)i;
+        n++;
+    }
+    return -1;
+}
+
+static uint32_t cosmetic_unlocked_count(const SaveData *sd, CosSlot slot) {
+    uint32_t n = COS_SLOT_COUNTS[slot], c = 0u;
+    for (uint32_t i = 1; i < n; i++) {
+        if (cosmetic_is_unlocked(sd, (CosItem)COS_SLOT_ITEMS[slot][i])) c++;
+    }
+    return c;
+}
+
+static uint32_t cosmetic_equipped_pos(const SaveData *sd, CosSlot slot) {
+    uint8_t cur = sd->equipped[slot];
+    uint32_t n = COS_SLOT_COUNTS[slot], c = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t it = COS_SLOT_ITEMS[slot][i];
+        if (it == COS_NONE || cosmetic_is_unlocked(sd, (CosItem)it)) {
+            c++;
+            if (it == cur) return c;
+        }
+    }
+    return 0u;
+}
+
+/* ============================================================
+ * ASSETS & PIPELINES (Straight-line init, zero error ladders)
+ * ============================================================ */
+
+static bool load_assets(AndroidApp *app, Assets *as) {
+    memset(as, 0, sizeof *as);
+    assets_set_android_manager(app->native->activity->assetManager);
+
+    as->atlas_img = upload_texture(app->gpu, NULL, "art/atlas.png", NULL, NULL, NULL);
+    as->paper_img = upload_texture(app->gpu, NULL, "art/paper.png", NULL, NULL, NULL);
+    as->font_img  = upload_texture(app->gpu, NULL, "art/font.png",  NULL, NULL, NULL);
+    if (MU_UNLIKELY(!HANDLE_VALID(as->atlas_img) || !HANDLE_VALID(as->paper_img) || !HANDLE_VALID(as->font_img))) {
+        app_fallback(app, "ART LOAD FAILED", "Could not decode game textures from APK assets.");
+        return false;
+    }
+
+    DataSpan at = app_asset_required(app->native, "art/atlas.txt");
+    if (MU_UNLIKELY(!at.data)) return false;
+    bool atlas_ok = mu_atlas_parse(&as->atlas, at.data, at.size);
+    app_asset_free(at);
+    if (MU_UNLIKELY(!atlas_ok)) return false;
+
+    static const char *const SPR_NAMES[SPR_COUNT] = {
+        [SPR_SOLID_A]       = "plat_solid_a",
+        [SPR_SOLID_B]       = "plat_solid_b",
+        [SPR_MOVING]        = "plat_moving",
+        [SPR_CRUMBLE]       = "plat_crumble",
+        [SPR_SPRING]        = "plat_spring",
+        [SPR_COIL]          = "spring_coil",
+        [SPR_SCAP]          = "spring_cap",
+        [SPR_SPROUT]        = "sprout_leaf",
+        [SPR_GEM]           = "gem",
+        [SPR_CHILI]         = "pickup_chili",
+        [SPR_PSHIELD]       = "pickup_shield",
+        [SPR_BUBBLE]        = "shield_bubble",
+        [SPR_HEART]         = "ico_heart",
+        [SPR_HEART0]        = "ico_heart_empty",
+        [SPR_GLOW]          = "soft_glow",
+        [SPR_PUFF]          = "puff",
+        [SPR_SPARK]         = "spark",
+        [SPR_RING]          = "ring",
+        [SPR_SHARD_A]       = "shard_a",
+        [SPR_SHARD_B]       = "shard_b",
+        [SPR_EYE_OPEN]      = "eye_open",
+        [SPR_EYE_ANGRY]     = "eye_angry",
+        [SPR_EYE_BLINK]     = "eye_blink",
+        [SPR_EYE_HAPPY]     = "eye_happy",
+        [SPR_EYE_EFFORT]    = "eye_effort",
+        [SPR_CHEEK]         = "cheek",
+        [SPR_MOUTH_O]       = "mouth_o",
+        [SPR_MOUTH_SMILE]   = "mouth_smile",
+        [SPR_ICO_SOUND_ON]  = "ico_sound_on",
+        [SPR_ICO_SOUND_OFF] = "ico_sound_off",
+        [SPR_ICO_PAUSE]     = "ico_pause",
+        [SPR_ICO_PLAY]      = "ico_play",
+        [SPR_COS_SCARF]     = "cos_scarf",
+        [SPR_COS_GOGGLES]   = "cos_goggles",
+        [SPR_COS_WIZHAT]    = "cos_wizhat",
+        [SPR_COS_FLOWER]    = "cos_flower",
+        [SPR_COS_EARMUFFS]  = "cos_earmuffs",
+        [SPR_COS_HALO]      = "cos_halo",
+        [SPR_COS_WING_R]    = "cos_wing_r",
+        [SPR_COS_WING_L]    = "cos_wing_l",
+        [SPR_COS_BFLY]      = "cos_bfly",
+        [SPR_COS_BACKPACK]  = "cos_backpack",
+        [SPR_COS_STRAW]     = "cos_strawhat",
+        [SPR_COS_BEANIE]    = "cos_beanie",
+        [SPR_COS_CAPE]      = "cos_cape",
+        [SPR_PLAT_SNOW]        = "plat_snow",
+        [SPR_PLAT_FROST]       = "plat_frost",
+        [SPR_PLAT_PHASE]       = "plat_phase",
+        [SPR_PLAT_PHASE_GHOST] = "plat_phase_ghost",
+        [SPR_PLAT_ELEV]        = "plat_elev",
+        [SPR_PLAT_BELL]        = "plat_bell",
+        [SPR_PLAT_CRYSTAL]     = "plat_crystal",
+        [SPR_PLAT_LAVA]        = "plat_lava",
+        [SPR_PLAT_CHEVRON]     = "plat_chevron",
+        [SPR_STAR_BUMPER]      = "star_bumper",
+        [SPR_MAGNET]           = "pickup_magnet",
+        [SPR_COIN]             = "pickup_coin",
+        [SPR_HAZARD_SHARD]     = "hazard_shard",
+        [SPR_MOCHI_ROSE]       = "mochi_rose",
+        [SPR_MOCHI_MINT]       = "mochi_mint",
+        [SPR_MOCHI_LAVENDER]   = "mochi_lavender",
+        [SPR_PLAT_SPRING]      = "plat_blossom",
+        [SPR_PLAT_AUTUMN]      = "plat_autumn",
+        [SPR_PLAT_MONSOON]     = "plat_monsoon",
+        [SPR_PLAT_DESERT]      = "plat_desert",
+        [SPR_PLAT_VOLCANIC]    = "plat_volcanic",
+        [SPR_PLAT_FOREST]      = "plat_forest",
+        [SPR_PLAT_RUINS]       = "plat_ruins",
+        [SPR_PLAT_CELESTIAL]   = "plat_celestial",
+        [SPR_PLAT_CRYSTAL2]    = "plat_crystal2",
+        [SPR_PLAT_CACTUS]      = "plat_cactus",
+        [SPR_PLAT_OBSIDIAN]    = "plat_obsidian",
+        [SPR_PLAT_CANOPY]      = "plat_canopy",
+        [SPR_PLAT_COLUMN]      = "plat_column",
+        [SPR_PLAT_WATERFALL2]  = "plat_waterfall2",
+        [SPR_PLAT_PORTALRING]  = "plat_portalring",
+        [SPR_CHEST]            = "treasure_chest",
+        [SPR_PORTAL]           = "portal_disc",
+        [SPR_GUST]             = "gust_swirl",
+        [SPR_MOON]             = "moon_token",
+    };
+    if (MU_UNLIKELY(!mu_atlas_resolve(&as->atlas, SPR_NAMES, as->spr, SPR_COUNT))) {
+        LOGW(TAG, "one or more sprites missing from art/atlas.txt");
+    }
+
+    DataSpan ft = app_asset_required(app->native, "art/font.txt");
+    if (MU_UNLIKELY(!ft.data)) return false;
+    bool font_ok = mu_font_parse(&as->font, ft.data, ft.size);
+    app_asset_free(ft);
+    return atlas_ok && font_ok;
+}
+
+static DrawState make_draw_state(uint8_t blend) {
+    return (DrawState){
+        .samples       = SC_1,
+        .blend         = blend,
+        .depth_compare = CMP_NONE,
+        .depth_write   = 0,
+        .cull          = CULL_NONE,
+        .topology      = TOPO_TRI,
+        .write_mask    = 0xFu,
+    };
+}
+
+static void init_gpu_res(AndroidApp *app, GpuRes *res) {
+    memset(res, 0, sizeof *res);
+    Gpu *g = app->gpu;
+
+    res->vs_screen    = shader_load(g, &(ShaderDesc){ .code = { vs_screen_spv,    sizeof vs_screen_spv },    .entry = "vs_screen",    .stage = STAGE_VERTEX });
+    res->fs_sky       = shader_load(g, &(ShaderDesc){ .code = { fs_sky_spv,       sizeof fs_sky_spv },       .entry = "fs_sky",       .stage = STAGE_FRAGMENT });
+    res->vs_sprite    = shader_load(g, &(ShaderDesc){ .code = { vs_sprite_spv,    sizeof vs_sprite_spv },    .entry = "vs_sprite",    .stage = STAGE_VERTEX });
+    res->fs_sprite    = shader_load(g, &(ShaderDesc){ .code = { fs_sprite_spv,    sizeof fs_sprite_spv },    .entry = "fs_sprite",    .stage = STAGE_FRAGMENT });
+    res->vs_blob      = shader_load(g, &(ShaderDesc){ .code = { vs_blob_spv,      sizeof vs_blob_spv },      .entry = "vs_blob",      .stage = STAGE_VERTEX });
+    res->fs_blob      = shader_load(g, &(ShaderDesc){ .code = { fs_blob_spv,      sizeof fs_blob_spv },      .entry = "fs_blob",      .stage = STAGE_FRAGMENT });
+    res->fs_bloom_pre = shader_load(g, &(ShaderDesc){ .code = { fs_bloom_pre_spv, sizeof fs_bloom_pre_spv }, .entry = "fs_bloom_pre", .stage = STAGE_FRAGMENT });
+    res->fs_comp      = shader_load(g, &(ShaderDesc){ .code = { fs_composite_spv, sizeof fs_composite_spv }, .entry = "fs_composite", .stage = STAGE_FRAGMENT });
+
+    res->samp_lin = sampler_linear_clamp(g);
+    res->samp_rep = sampler_linear_repeat(g);
+
+    size_t fbuf_sz = 256u + MAX_SPRITE_VERTS * sizeof(SpriteVert) + MAX_BLOB_VERTS * sizeof(BlobVert);
+    for (uint32_t i = 0; i < 3u; i++) {
+        res->frame_bufs[i] = buffer_create(g, &(BufferDesc){
+            .name         = "frame_buf",
+            .size         = fbuf_sz,
+            .usage        = BUF_UNIFORM | BUF_VERTEX | BUF_DEVICE,
+            .host_visible = true,
+        });
+        res->frame_ptrs[i] = (uint8_t *)buffer_info(g, res->frame_bufs[i]).mapped;
+    }
+
+    uint16_t *idx = malloc(MAX_QUAD_INDICES * sizeof(uint16_t));
+    for (uint32_t i = 0; i < MAX_SPRITE_VERTS / 4u; i++) {
+        uint16_t b = (uint16_t)(i * 4u);
+        idx[i * 6u + 0u] = b + 0u;
+        idx[i * 6u + 1u] = b + 1u;
+        idx[i * 6u + 2u] = b + 2u;
+        idx[i * 6u + 3u] = b + 2u;
+        idx[i * 6u + 4u] = b + 1u;
+        idx[i * 6u + 5u] = b + 3u;
+    }
+    res->quad_idx_buf = buffer_create(g, &(BufferDesc){
+        .name  = "quad_idx",
+        .size  = MAX_QUAD_INDICES * sizeof(uint16_t),
+        .usage = BUF_INDEX | BUF_XFER_DST,
+    });
+    Upload *u = upload_begin(g);
+    upload_buffer(u, RANGE(res->quad_idx_buf, MAX_QUAD_INDICES * sizeof(uint16_t)),
+                  (DataSpan){ idx, MAX_QUAD_INDICES * sizeof(uint16_t) });
+    upload_end(g, u);
+    free(idx);
+
+    if (MU_UNLIKELY(!load_assets(app, &res->assets))) return;
+
+    PassFormat scene_fmt = { .color_count = 1, .colors = { FMT_RGBA8_UNORM } };
+    DrawState st_opaque  = make_draw_state(BLEND_OPAQUE);
+    DrawState st_premul  = make_draw_state(BLEND_PREMUL);
+    DrawState st_add     = make_draw_state(BLEND_ADD);
+
+    VertexLayout sprite_layout = {
+        .strides = { sizeof(SpriteVert), 0 },
+        .attribs = {
+            { .location = 0, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, pos_uv), .format = ATTR_FLOAT32x4 },
+            { .location = 1, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, color),  .format = ATTR_FLOAT32x4 },
+            { .location = 2, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, fx),     .format = ATTR_FLOAT32x4 },
+            { .location = 3, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, extra),  .format = ATTR_FLOAT32x4 },
+        },
+        .attrib_count = 4,
+    };
+
+    VertexLayout blob_layout = {
+        .strides = { sizeof(BlobVert), 0 },
+        .attribs = {
+            { .location = 0, .binding = 0, .offset = (uint16_t)offsetof(BlobVert, pos_uv),  .format = ATTR_FLOAT32x4 },
+            { .location = 1, .binding = 0, .offset = (uint16_t)offsetof(BlobVert, g_mode),  .format = ATTR_FLOAT32x4 },
+            { .location = 2, .binding = 0, .offset = (uint16_t)offsetof(BlobVert, col_top), .format = ATTR_FLOAT32x4 },
+            { .location = 3, .binding = 0, .offset = (uint16_t)offsetof(BlobVert, col_bot), .format = ATTR_FLOAT32x4 },
+        },
+        .attrib_count = 4,
+    };
+
+    res->pipe_sky = pipe_create(g, &(PipeDesc){
+        .name = "sky", .vertex = res->vs_screen, .fragment = res->fs_sky,
+        .state = st_opaque, .format = scene_fmt,
+    });
+    res->pipe_sprite = pipe_create(g, &(PipeDesc){
+        .name = "sprite", .vertex = res->vs_sprite, .fragment = res->fs_sprite,
+        .state = st_premul, .format = scene_fmt, .vertex_layout = sprite_layout,
+    });
+    res->pipe_sprite_add = pipe_create(g, &(PipeDesc){
+        .name = "sprite_add", .vertex = res->vs_sprite, .fragment = res->fs_sprite,
+        .state = st_add, .format = scene_fmt, .vertex_layout = sprite_layout,
+    });
+    res->pipe_blob = pipe_create(g, &(PipeDesc){
+        .name = "blob", .vertex = res->vs_blob, .fragment = res->fs_blob,
+        .state = st_premul, .format = scene_fmt, .vertex_layout = blob_layout,
+    });
+    res->pipe_bloom_pre = pipe_create(g, &(PipeDesc){
+        .name = "bloom_pre", .vertex = res->vs_screen, .fragment = res->fs_bloom_pre,
+        .state = st_opaque, .format = scene_fmt,
+    });
+
+    res->swap_fmt = FMT_NONE;
+    res->ready = true;
+}
+
+static void ensure_swap_pipes(Gpu *g, GpuRes *res, Format ffmt) {
+    if (MU_LIKELY(res->swap_fmt == ffmt)) return;
+    if (HANDLE_VALID(res->pipe_comp)) pipe_destroy(g, res->pipe_comp);
+    if (HANDLE_VALID(res->pipe_ui))   pipe_destroy(g, res->pipe_ui);
+
+    PassFormat swap_pf = { .color_count = 1, .colors = { ffmt } };
+    DrawState st_opaque = make_draw_state(BLEND_OPAQUE);
+    DrawState st_premul = make_draw_state(BLEND_PREMUL);
+
+    VertexLayout sprite_layout = {
+        .strides = { sizeof(SpriteVert), 0 },
+        .attribs = {
+            { .location = 0, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, pos_uv), .format = ATTR_FLOAT32x4 },
+            { .location = 1, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, color),  .format = ATTR_FLOAT32x4 },
+            { .location = 2, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, fx),     .format = ATTR_FLOAT32x4 },
+            { .location = 3, .binding = 0, .offset = (uint16_t)offsetof(SpriteVert, extra),  .format = ATTR_FLOAT32x4 },
+        },
+        .attrib_count = 4,
+    };
+
+    res->pipe_comp = pipe_create(g, &(PipeDesc){
+        .name = "comp", .vertex = res->vs_screen, .fragment = res->fs_comp,
+        .state = st_opaque, .format = swap_pf,
+    });
+    res->pipe_ui = pipe_create(g, &(PipeDesc){
+        .name = "ui", .vertex = res->vs_sprite, .fragment = res->fs_sprite,
+        .state = st_premul, .format = swap_pf, .vertex_layout = sprite_layout,
+    });
+    res->swap_fmt = ffmt;
+}
+
+/* ============================================================
+ * SOA TABLE INSERT / SWAP-REMOVE KERNELS
+ * ============================================================ */
+
+static uint32_t plat_push(PlatCols cols, float x, float y, float w) {
+    uint32_t i = *cols.count;
+    if (MU_UNLIKELY(i >= cols.cap)) return UINT32_MAX;
+    cols.x[i] = x; cols.y[i] = y; cols.w[i] = w;
+    cols.dip[i] = 0.0f; cols.dip_v[i] = 0.0f;
+    cols.tilt[i] = 0.0f; cols.tilt_v[i] = 0.0f;
+    cols.hit_flash[i] = 0.0f;
+    *cols.count = i + 1u;
+    return i;
+}
+
+/* variant: -1 = random moss (0/1); 2 snow, 3 frost, 4 phase, 5 crystal, 6 chevron */
+static void add_solid_v(GameWorld *w, float x, float y, float width, int variant) {
+    uint32_t i = plat_push(cols_solid(&w->solid), x, y, width);
+    if (i != UINT32_MAX) {
+        w->solid.variant[i] = (variant >= 0) ? (uint8_t)variant
+                            : (uint8_t)(mu_pcg32_next_u32(&w->rng) & 1u);
+        w->solid.base_y[i] = y;
+        w->solid.phase[i]  = rng_f(w) * 3.15f;
+    }
+}
+
+static void add_solid(GameWorld *w, float x, float y, float width) {
+    add_solid_v(w, x, y, width, -1);
+}
+
+static void add_moving(GameWorld *w, float x, float y, float width) {
+    uint32_t i = plat_push(cols_moving(&w->moving), x, y, width);
+    if (i != UINT32_MAX) {
+        float hgt = -y;
+        float d2  = clampf((hgt - 6000.0f) / 54000.0f, 0.0f, 1.0f);
+        float d1  = fminf(1.0f, hgt / 6000.0f);
+        float asc = (hgt > 20000.0f) ? fminf(24.0f, 1.0f + (hgt - 20000.0f) / 50000.0f) : 0.0f;
+        w->moving.dir[i]   = (rng_f(w) < 0.5f) ? -1.0f : 1.0f;
+        w->moving.speed[i] = (62.0f + 78.0f * rng_f(w)) * (1.0f + 0.25f * d1 + 1.7f * d2) * (1.0f + asc * 0.07f);
+    }
+}
+
+static void add_spring_v(GameWorld *w, float x, float y, float width, uint8_t variant) {
+    uint32_t i = plat_push(cols_spring(&w->spring), x, y, width);
+    if (i != UINT32_MAX) {
+        w->spring.anim[i]    = 0.0f;
+        w->spring.variant[i] = variant;
+    }
+}
+
+static void add_elev(GameWorld *w, float x, float y, float width) {
+    uint32_t i = plat_push(cols_elev(&w->elev), x, y, width);
+    if (i == UINT32_MAX) return;
+    float asc2 = (-y > 20000.0f) ? fminf(24.0f, 1.0f + (-y - 20000.0f) / 50000.0f) : 0.0f;
+    w->elev.base_y[i] = y;
+    w->elev.phase[i]  = rng_f(w) * 6.283f;
+    w->elev.amp[i]    = fminf(58.0f, 38.0f + asc2 * 1.5f);
+    w->elev.speed[i]  = (1.1f + rng_f(w) * 0.7f) * (1.0f + asc2 * 0.05f);
+}
+
+static void add_flip(GameWorld *w, float x, float y, float width) {
+    uint32_t i = plat_push(cols_flip(&w->flip), x, y, width);
+    if (i == UINT32_MAX) return;
+    w->flip.base_y[i] = y;
+    w->flip.phase[i]  = rng_f(w) * 4.0f;
+}
+
+static void add_crumble(GameWorld *w, float x, float y, float width) {
+    (void)plat_push(cols_crumble(&w->crumble), x, y, width);
+}
+
+static void pickup_push(PickupCols cols, GameWorld *w, float x, float y) {
+    uint32_t i = *cols.count;
+    if (MU_UNLIKELY(i >= cols.cap)) return;
+    cols.x[i] = x; cols.y[i] = y; cols.bob[i] = rng_f(w) * 6.283f;
+    *cols.count = i + 1u;
+}
+
+static void spawn_kin_part(KinPartCols cols, GameWorld *w, float x, float y,
+                           float vx, float vy, float size, float life, float grav,
+                           float r, float g, float b, float a, uint8_t variant) {
+    uint32_t i = *cols.count;
+    if (MU_UNLIKELY(i >= cols.cap)) return;
+    cols.x[i] = x; cols.y[i] = y; cols.vx[i] = vx; cols.vy[i] = vy;
+    cols.rot[i] = rng_f(w) * 6.283f;
+    cols.vrot[i] = (rng_f(w) - 0.5f) * 14.0f;
+    cols.life[i] = life;
+    cols.inv_max_life[i] = 1.0f / fmaxf(life, 0.001f);
+    cols.size[i] = size;
+    cols.gravity[i] = grav;
+    cols.r[i] = r; cols.g[i] = g; cols.b[i] = b; cols.a[i] = a;
+    cols.variant[i] = variant;
+    *cols.count = i + 1u;
+}
+
+static void spawn_burst(KinPartCols cols, GameWorld *w, float x, float y,
+                        float r, float g, float b, int n, float speed, bool upward, bool is_puff) {
+    for (int i = 0; i < n; i++) {
+        float ang  = upward ? (-MU_PI * (0.12f + 0.76f * rng_f(w))) : (rng_f(w) * 2*MU_PI);
+        float sp   = speed * (0.42f + 0.75f * rng_f(w));
+        float life = 0.32f + 0.36f * rng_f(w);
+        float sz   = is_puff ? (8.0f + 9.0f * rng_f(w)) : (5.0f + 7.0f * rng_f(w));
+        spawn_kin_part(cols, w, x, y, cosf(ang) * sp, sinf(ang) * sp, sz, life, 720.0f, r, g, b, 0.95f, 0u);
+    }
+}
+
+static void spawn_ring(GameWorld *w, float x, float y, float size, float life,
+                       float r, float g, float b, float a) {
+    uint32_t i = w->rings.count;
+    if (MU_UNLIKELY(i >= CAP_RINGS)) return;
+    w->rings.x[i] = x; w->rings.y[i] = y; w->rings.size[i] = size;
+    w->rings.life[i] = life; w->rings.inv_max_life[i] = 1.0f / fmaxf(life, 0.001f);
+    w->rings.r[i] = r; w->rings.g[i] = g; w->rings.b[i] = b; w->rings.a[i] = a;
+    w->rings.count = i + 1u;
+}
+
+static void spawn_float(GameWorld *w, float x, float y, const char *txt,
+                        float r, float g, float b, float scale) {
+    uint32_t i = w->floats.count;
+    if (MU_UNLIKELY(i >= CAP_FLOATS)) return;
+    w->floats.x[i] = clampf(x, 54.0f, LOGICAL_W - 54.0f);
+    w->floats.y[i] = y;
+    w->floats.life[i] = 0.85f;
+    w->floats.inv_max_life[i] = 1.0f / 0.85f;
+    w->floats.scale[i] = scale;
+    w->floats.r[i] = r; w->floats.g[i] = g; w->floats.b[i] = b;
+    snprintf(w->floats.text[i], sizeof w->floats.text[i], "%s", txt);
+    w->floats.count = i + 1u;
+}
+
+/* ============================================================
+ * PROCEDURAL WORLD GENERATION (Guaranteed Winnable Main Path)
+ * ============================================================ */
+
+/* Theme ladder (altitude metres): Meadow 0-1k, Winter 1-3k, Spring 3-5k,
+   Autumn 5-7k, Monsoon 7-9k, Desert 9-11k, Volcanic 11-13k, Forest 13-15k,
+   Ruins 15-17k, Crystal 17-20k, Celestial 20k+, then Winter..Celestial cycle.
+   Ids: 0 Meadow, 1 Winter, 2 Spring, 3 Autumn, 4 Monsoon, 5 Desert,
+        6 Volcanic, 7 Forest, 8 Ruins, 9 Crystal, 10 Celestial. */
+static const float THEME_BOUNDS[10] = { 1000.0f, 3000.0f, 5000.0f, 7000.0f, 9000.0f,
+                                        11000.0f, 13000.0f, 15000.0f, 17000.0f, 20000.0f };
+static const char *const THEME_NAMES[11] = {
+    "SUNLIT MEADOW", "WINTER", "SPRING", "AUTUMN", "MONSOON", "DESERT",
+    "VOLCANIC", "FOREST", "RUINS", "CRYSTAL", "CELESTIAL",
+};
+static int theme_at_m(float alt_m) {
+    if (alt_m >= 22000.0f) {
+        return 1 + (int)((alt_m - 22000.0f) / 2000.0f) % 10;
+    }
+    int t = 0;
+    while (t < 10 && alt_m >= THEME_BOUNDS[t]) t++;
+    return t;
+}
+static int season_at(float height_px) { return theme_at_m(height_px * 0.1f); }
+
+/* Ascension level: every 5000m past 2000m, capped — remix scaling for tiles. */
+static int ascension_at_m(float alt_m) {
+    if (alt_m < 2000.0f) return 0;
+    int a = 1 + (int)((alt_m - 2000.0f) / 5000.0f);
+    return a > 24 ? 24 : a;
+}
+
+static void spawn_next_platform(GameWorld *w) {
+    float height = -w->next_plat_y;
+    float diff   = fminf(1.0f, height / 6000.0f);
+    float diff2  = clampf((height - 6000.0f) / 54000.0f, 0.0f, 1.0f); /* 600m..6000m alt */
+    int   season = season_at(height);
+    float gap    = 68.0f + diff * 44.0f + rng_f(w) * (24.0f + diff * 14.0f);
+    if (gap > 134.0f) gap = 134.0f; /* >= 42px clearance below 176.95px bounce apex */
+    float pw     = fmaxf(52.0f - diff2 * 6.0f, 88.0f - diff * 30.0f);
+
+    float r = rng_f(w);
+    bool is_spring = (r < 0.10f);
+    /* Bell pads replace some springs past 450m. */
+    uint8_t spring_var = (is_spring && height > 4500.0f && rng_f(w) < 0.4f) ? 1u : 0u;
+    bool is_moving = (!is_spring && r < 0.20f + 0.30f * diff + 0.18f * diff2);
+    bool is_elev   = (!is_spring && !is_moving && height > 5000.0f && rng_f(w) < 0.09f + 0.05f * diff2);
+
+    /* Setpiece director: rotating forced patterns past 1500m (anti-repetition). */
+    bool sp_active = false;
+    bool force_arc = false, force_bumper = false, force_coin = false;
+    int  force_variant = -1;
+    if (height > 15000.0f) {
+        if (w->sp_left <= 0 && --w->sp_cd <= 0) {
+            w->sp_kind = (uint8_t)(w->sp_counter++ % 6);
+            w->sp_left = 3;
+            w->sp_cd = 16 + (int)(rng_f(w) * 10.0f);
+        }
+        if (w->sp_left > 0) {
+            sp_active = true;
+            switch (w->sp_kind) {
+                case 0: is_spring = true; spring_var = 1; is_moving = false; is_elev = false; break; /* bell run */
+                case 1: is_spring = false; is_moving = false; is_elev = false; force_variant = 3; break; /* frost highway */
+                case 2: is_spring = false; is_moving = false; is_elev = true; break;                      /* elevator run */
+                case 3: force_bumper = true; break;                                                       /* bumper slalom */
+                case 4: force_arc = true; break;                                                          /* gem stream */
+                default: force_coin = true; break;                                                        /* coin trail */
+            }
+        }
+    }
+    if ((is_moving || is_elev) && gap > 118.0f) gap = 118.0f;
+
+    float max_dx = 178.0f - 0.30f * fmaxf(0.0f, gap - 84.0f);
+    float delta  = (rng_f(w) * 2.0f - 1.0f) * max_dx;
+    float cx     = w->safe_x + delta;
+    if (cx < 0.0f) cx += LOGICAL_W;
+    if (cx >= LOGICAL_W) cx -= LOGICAL_W;
+    float px     = clampf(cx - pw * 0.5f, 8.0f, LOGICAL_W - pw - 8.0f);
+
+    if (is_spring) {
+        add_spring_v(w, px, w->next_plat_y, pw, spring_var);
+    } else if (is_moving) {
+        add_moving(w, px, w->next_plat_y, pw);
+    } else if (is_elev) {
+        add_elev(w, px, w->next_plat_y, pw);
+    } else {
+        /* Solid reskins/mechanics by theme + altitude. */
+        static const int8_t THEME_VAR[11] = { -1, 2, 7, 8, 9, 10, 11, 12, 13, 5, 14 };
+        int variant = force_variant;
+        float vr = rng_f(w);
+        if (variant < 0 && vr < 0.55f && THEME_VAR[season] >= 0) variant = THEME_VAR[season];
+        else if (variant < 0 && vr < 0.70f) {
+            static const int8_t THEME_ALT_VAR[11] = { -1, -1, -1, -1, 20, 16, 17, 18, 19, 15, 21 };
+            variant = THEME_ALT_VAR[season];
+        }
+        if (variant < 0 && height > 7500.0f && rng_f(w) < (season == 1 ? 0.22f : 0.08f)) variant = 3; /* frost (own roll) */
+        if (variant < 0 && height > 2000.0f && rng_f(w) < 0.06f) variant = 6;          /* chevron (own roll) */
+        add_solid_v(w, px, w->next_plat_y, pw, variant);
+    }
+    w->safe_x = px + pw * 0.5f;
+
+    if (w->angry_cd > 0) w->angry_cd--;
+    if (w->shield_cd > 0) w->shield_cd--;
+    if (w->life_cd > 0) w->life_cd--;
+    if (w->magnet_cd > 0) w->magnet_cd--;
+    if (w->moon_cd > 0) w->moon_cd--;
+
+    bool placed_pickup = false;
+    if (force_coin) {
+        pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - 34.0f);
+        placed_pickup = true;
+    } else if (w->lives < MAX_LIVES && !is_spring && w->life_cd == 0 && rng_f(w) < (w->lives == 1 ? 0.15f : 0.09f)) {
+        pickup_push(cols_power(&w->hearts), w, w->safe_x, w->next_plat_y - 34.0f);
+        w->life_cd = 10;
+        placed_pickup = true;
+    } else if (!is_spring && height > 4500.0f && w->angry_cd == 0 && rng_f(w) < 0.045f) {
+        pickup_push(cols_power(&w->chilis), w, w->safe_x, w->next_plat_y - 34.0f);
+        w->angry_cd = 22;
+        placed_pickup = true;
+    } else if (height > 3000.0f && w->magnet_cd == 0 && rng_f(w) < 0.035f) {
+        pickup_push(cols_power(&w->magnets), w, w->safe_x, w->next_plat_y - 34.0f);
+        w->magnet_cd = 26;
+        placed_pickup = true;
+    } else if (height > 20000.0f && rng_f(w) < 0.018f) {
+        pickup_push(cols_power(&w->chests), w, w->safe_x, w->next_plat_y - 34.0f);
+        placed_pickup = true;
+    } else if (height > 100000.0f && rng_f(w) < 0.014f) {
+        pickup_push(cols_power(&w->portals), w, w->safe_x, w->next_plat_y - 40.0f);
+        placed_pickup = true;
+    } else if (height > 30000.0f && w->moon_cd == 0 && rng_f(w) < 0.03f) {
+        pickup_push(cols_power(&w->moons), w, w->safe_x, w->next_plat_y - 34.0f);
+        w->moon_cd = 24;
+        placed_pickup = true;
+    } else if (rng_f(w) < 0.10f) {
+        pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - 34.0f);
+        placed_pickup = true;
+    } else if (rng_f(w) < 0.24f) {
+        pickup_push(cols_gems(&w->gems), w, w->safe_x, w->next_plat_y - 34.0f);
+        placed_pickup = true;
+    } else if (!is_spring && height > 450.0f && w->shield_cd == 0 && rng_f(w) < 0.055f) {
+        pickup_push(cols_power(&w->shields), w, w->safe_x, w->next_plat_y - 34.0f);
+        w->shield_cd = 20;
+        placed_pickup = true;
+    }
+
+    /* Gem Stream micro-event: parabolic arc of 5 gems above the new platform. */
+    if (force_arc || (height > 3000.0f && rng_f(w) < 0.055f)) {
+        for (int k = 0; k < 5; k++) {
+            float off = (float)(k - 2);
+            float gx  = w->safe_x + off * 28.0f;
+            if (gx < 10.0f) gx += LOGICAL_W;
+            if (gx >= LOGICAL_W - 10.0f) gx -= LOGICAL_W;
+            float gy  = w->next_plat_y - 42.0f - (1.0f - (off * off) * 0.25f) * 34.0f;
+            pickup_push(cols_gems(&w->gems), w, gx, gy);
+        }
+    }
+
+    /* Star Bumper: floating mid-gap orb past 1000m altitude. */
+    if (force_bumper || (height > 10000.0f && rng_f(w) < 0.06f)) {
+        float bx2 = w->safe_x + (rng_f(w) < 0.5f ? 110.0f : -110.0f);
+        if (bx2 < 16.0f) bx2 += LOGICAL_W;
+        if (bx2 >= LOGICAL_W - 16.0f) bx2 -= LOGICAL_W;
+        pickup_push(cols_power(&w->bumps), w, bx2, w->next_plat_y - gap * 0.5f);
+    }
+
+    /* Off-path risk/reward branch: crumble, phase tile, or flip tile + greedy pickup. */
+    if (gap >= 82.0f && rng_f(w) < (0.14f + 0.26f * diff + 0.14f * diff2)) {
+        float cw   = fmaxf(50.0f, pw - 4.0f);
+        float c_cx = w->safe_x + LOGICAL_W * (0.38f + 0.24f * rng_f(w));
+        if (c_cx >= LOGICAL_W) c_cx -= LOGICAL_W;
+        float c_px = clampf(c_cx - cw * 0.5f, 8.0f, LOGICAL_W - cw - 8.0f);
+        float c_py = w->next_plat_y - gap * (0.38f + 0.24f * rng_f(w));
+        if (fabsf((c_px + cw * 0.5f) - w->safe_x) > pw * 0.75f) {
+            float br = rng_f(w);
+            if (height > 10000.0f && br < 0.22f)      add_flip(w, c_px, c_py, cw);
+            else if (height > 8500.0f && br < 0.45f)  add_solid_v(w, c_px, c_py, cw, 4); /* phase */
+            else                                      add_crumble(w, c_px, c_py, cw);
+            if (!placed_pickup) {
+                float pr = rng_f(w);
+                if (height > 20000.0f && pr < 0.08f) {
+                    pickup_push(cols_power(&w->chests), w, c_px + cw * 0.5f, c_py - 34.0f);
+                } else if (height > 8000.0f && pr < 0.12f && w->angry_cd == 0) {
+                    pickup_push(cols_power(&w->chilis), w, c_px + cw * 0.5f, c_py - 34.0f);
+                    w->angry_cd = 22;
+                } else if (height > 8000.0f && pr < 0.22f && w->shield_cd == 0) {
+                    pickup_push(cols_power(&w->shields), w, c_px + cw * 0.5f, c_py - 34.0f);
+                    w->shield_cd = 20;
+                } else if (pr < 0.45f) {
+                    pickup_push(cols_gems(&w->gems), w, c_px + cw * 0.5f, c_py - 34.0f);
+                }
+            }
+        }
+    }
+
+    if (sp_active) w->sp_left--;
+    w->next_plat_y -= gap;
+}
+
+static void world_reset(GameWorld *w, bool start_playing) {
+    w->solid.count = 0; w->moving.count = 0; w->spring.count = 0; w->crumble.count = 0;
+    w->elev.count = 0; w->flip.count = 0; w->hazards.count = 0;
+    w->gems.count  = 0; w->chilis.count = 0; w->shields.count = 0; w->hearts.count = 0;
+    w->magnets.count = 0; w->coins_tbl.count = 0; w->bumps.count = 0;
+    w->chests.count = 0; w->portals.count = 0; w->moons.count = 0;
+    w->puffs.count = 0; w->sparks.count = 0; w->shards.count = 0; w->rings.count = 0;
+    w->floats.count = 0;
+
+    w->score = 0; w->gem_score = 0; w->bonus_score = 0; w->combo = 0;
+    w->max_height = 0.0f;
+    w->camera_y = -w->logical_h; w->prev_camera_y = w->camera_y;
+    w->sim_accum = 0.0f;
+
+    w->frost_t = 0.0f; w->magnet_t = 0.0f; w->magnet_cd = 14; w->moon_cd = 18; w->run_coins = 0;
+    w->rain_t = 0.0f; w->rain_wait = 26.0f; w->rain_spawn_t = 0.0f; w->rain_kind = 0;
+    w->ambient_t = 0.0f; w->wind_t = 0.0f; w->shop_open = false;
+    w->angry_t = 0.0f; w->angry_cd = 6; w->angry_fx_t = 0.0f;
+    w->shield_t = 0.0f; w->shield_cd = 5;
+    w->lives = MAX_LIVES; w->life_cd = 0; w->life_invuln_t = 0.0f; w->life_pop_t = 0.0f;
+    w->shake_mag = 0.0f; w->shake_x = 0.0f; w->shake_y = 0.0f;
+    w->flash = 0.0f; w->bloom_boost = 0.0f; w->streak_spark_t = 0.0f;
+    w->wrap_fx_t = 0.0f; w->wrap_fx_y = 0.0f;
+    w->score_pop = 0.0f; w->gameover_t = 0.0f; w->display_score = 0.0f;
+    w->is_new_best = false; w->passed_best = false;
+    w->zone_stage = 0; w->season_stage = 0; w->mile_stage = 0; w->asc_stage = 0;
+    w->sp_cd = 24; w->sp_left = 0; w->sp_counter = 0; w->sp_kind = 0;
+    w->event_idx = 0; w->moon_t = 0.0f; w->gust_t = 0.0f; w->gust_dir = 1.0f;
+    w->banner_t = 0.0f; w->banner_kind = 0; w->banner_text[0] = '\0';
+    w->run_gems = 0; w->run_chilis = 0; w->run_rescues = 0; w->unlock_note[0] = '\0';
+    w->touch_hint_a = 1.0f; w->steer_id = -1; w->has_touch = false;
+    w->tut_open = false;
+
+    float start_y = start_playing ? -92.0f : (-w->logical_h * 0.65f);
+    add_solid(w, LOGICAL_W * 0.5f - 62.0f, start_y, 124.0f);
+    w->bx = LOGICAL_W * 0.5f;
+    w->by = start_y - BALL_R - 2.0f;
+    w->prev_bx = w->bx; w->prev_by = w->by;
+    w->vx = 0.0f; w->vy = BOUNCE_VY;
+    w->squash_x = 1.0f; w->squash_y = 1.0f;
+    w->spin = 0.0f; w->sprout_ang = 0.0f; w->sprout_ang_v = 0.0f;
+    w->happy_t = 0.0f; w->trail_n = 0;
+
+    w->last_plat_y = -92.0f;
+    w->next_plat_y = -172.0f;
+    w->safe_x      = LOGICAL_W * 0.5f;
+    while (w->next_plat_y > w->camera_y - 260.0f) {
+        spawn_next_platform(w);
+    }
+    w->mode = start_playing ? MODE_PLAYING : MODE_START;
+}
+
+/* ============================================================
+ * SOA SIMULATION SYSTEMS (Hot Loops — Zero Pointer Chasing)
+ * ============================================================ */
+
+static void apply_common_landing(GameWorld *w, AudioSys *au, PlatCols cols, uint32_t i, bool is_spring, bool is_crumble) {
+    float p_cx = cols.x[i] + cols.w[i] * 0.5f;
+    float py   = cols.y[i];
+    float fall_vy = w->vy;
+    cols.hit_flash[i] = 1.0f;
+    cols.dip_v[i] = (is_spring ? 310.0f : 210.0f) * (fall_vy > 700.0f ? 1.25f : 1.0f);
+
+    float dx_hit = w->bx - p_cx;
+    if (save_wrap(&w->save)) {
+        if (dx_hit >  LOGICAL_W * 0.5f) dx_hit -= LOGICAL_W;
+        if (dx_hit < -LOGICAL_W * 0.5f) dx_hit += LOGICAL_W;
+    }
+    float hit_off = clampf(dx_hit / fmaxf(cols.w[i] * 0.5f, 1.0f), -1.0f, 1.0f);
+    cols.tilt_v[i] += hit_off * (is_spring ? 1.85f : 1.45f);
+    /* Edge-graze save juice: outer 14% of the tile. */
+    if (!is_spring && fabsf(hit_off) > 0.86f) {
+        cols.tilt_v[i] += hit_off * 0.9f;
+        spawn_float(w, w->bx, py - 30.0f, "TIP-TOE!", 1.0f, 0.86f, 0.42f, 1.05f);
+        spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, py, 1.0f, 0.92f, 0.55f, 5, 170.0f, true, false);
+    }
+
+    if (py < w->last_plat_y - 1.0f) w->combo++;
+    else w->combo = 0;
+    w->last_plat_y = fminf(w->last_plat_y, py);
+
+    float cx = w->bx;
+    if (is_spring) {
+        bool is_bell = (w->spring.variant[i] == 1u);
+        w->spring.anim[i] = 1.0f;
+        if (is_bell && fabsf(hit_off) <= 0.20f) {
+            /* Dead-center bell hit: sweet-spot super boost. */
+            w->vy = BOUNCE_VY * 1.35f;
+            w->combo += 2;
+            w->squash_x = 1.44f; w->squash_y = 0.58f;
+            w->happy_t = 0.72f;
+            add_shake(w, 6.5f);
+            w->flash = fmaxf(w->flash, 0.10f);
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.80f);
+            spawn_ring(w, cx, py, 18.0f, 0.30f, 1.0f, 0.84f, 0.30f, 0.90f);
+            spawn_ring(w, cx, py, 30.0f, 0.42f, 1.0f, 0.90f, 0.48f, 0.70f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, cx, py, 1.0f, 0.86f, 0.38f, 14, 320.0f, true, false);
+            spawn_float(w, cx, py - 30.0f, "PERFECT!", 1.0f, 0.84f, 0.30f, 1.25f);
+            audio_play(au, SND_STREAK, 1.5f);
+        } else if (is_bell) {
+            w->vy = BOUNCE_VY;
+            w->squash_x = 1.32f; w->squash_y = 0.68f;
+            add_shake(w, 3.0f);
+            spawn_ring(w, cx, py, 14.0f, 0.25f, 1.0f, 0.84f, 0.30f, 0.60f);
+            spawn_float(w, cx, py - 28.0f, "BELL", 1.0f, 0.88f, 0.48f, 1.0f);
+            audio_play(au, SND_BONK, 1.35f);
+        } else {
+            w->vy = SPRING_VY;
+            w->squash_x = 1.56f; w->squash_y = 0.48f;
+            w->sprout_ang_v += (rng_f(w) - 0.5f) * 14.0f;
+            w->happy_t = 0.72f;
+            add_shake(w, 8.5f);
+            w->flash = fmaxf(w->flash, 0.08f);
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.65f);
+            spawn_ring(w, cx, py, 20.0f, 0.36f, 1.0f, 0.90f, 0.48f, 0.82f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, cx, py, 1.0f, 0.88f, 0.42f, 16, 380.0f, true, false);
+            spawn_burst(KIN_COLS(&w->puffs,  CAP_PUFFS),  w, cx, py, 0.98f, 0.96f, 0.88f, 8, 200.0f, true, true);
+            spawn_float(w, cx, py - 28.0f, "SPRING!", 1.0f, 0.90f, 0.44f, 1.15f);
+            audio_play(au, SND_SPRING, 1.0f);
+        }
+    } else {
+        static const float PITCH_PENT[8] = { 261.6f, 293.7f, 329.6f, 392.0f, 440.0f, 523.3f, 587.3f, 659.3f };
+        w->vy = BOUNCE_VY;
+        w->squash_x = 1.32f; w->squash_y = 0.68f;
+        w->sprout_ang_v += -w->vx * 0.015f;
+        add_shake(w, 3.0f);
+        /* Octave lift per 1000m of altitude (capped at +2). */
+        float oct = fminf((-py) / 10000.0f, 2.0f);
+        audio_play(au, SND_BOUNCE, PITCH_PENT[(uint32_t)w->combo & 7u] * powf(2.0f, oct));
+        spawn_ring(w, cx, py, 14.0f, 0.25f, 0.95f, 0.96f, 0.92f, 0.45f);
+    }
+
+    float rel_y = (w->by - w->camera_y) / fmaxf(w->logical_h, 1.0f);
+    if (rel_y >= 0.80f && (!is_crumble || w->shield_t > 0.0f)) {
+        w->happy_t = fmaxf(w->happy_t, 0.65f);
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.45f);
+        spawn_ring(w, cx, py, 22.0f, 0.34f, 1.0f, 0.78f, 0.36f, 0.82f);
+        spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, cx, py, 1.0f, 0.84f, 0.40f, 6, 220.0f, true, false);
+        spawn_float(w, cx, py - 34.0f, (rel_y >= 0.88f) ? "SAVED!" : "CLOSE!", 1.0f, 0.86f, 0.42f, 1.15f);
+    }
+
+    if (w->combo > 0 && (w->combo % 5) == 0) {
+        char buf[24];
+        snprintf(buf, sizeof buf, "x%d STREAK!", w->combo);
+        spawn_float(w, cx, py - 48.0f, buf, 1.0f, 0.88f, 0.52f, 1.15f);
+        add_shake(w, 3.5f);
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.75f);
+        float tier = 1.0f + 0.12f * fminf((float)(w->combo / 5 - 1), 4.0f);
+        audio_play(au, SND_STREAK, tier);
+    }
+}
+
+static int32_t plat_find_hit_soa(const float * MU_RESTRICT px, const float * MU_RESTRICT py,
+                                 const float * MU_RESTRICT pw, uint32_t count,
+                                 float bx, float prev_y, float cur_y, bool wrap_on) {
+    float top_bound = prev_y + BALL_R - 6.0f;
+    float bot_bound = cur_y + BALL_R;
+    for (uint32_t i = 0; i < count; i++) {
+        float y = py[i];
+        if (y < top_bound || y > bot_bound) continue;
+        float half_w = pw[i] * 0.5f;
+        float dx = fabsf(bx - (px[i] + half_w));
+        if (wrap_on && dx > LOGICAL_W * 0.5f) dx = LOGICAL_W - dx;
+        if (dx < half_w + BALL_R * 0.6f) return (int32_t)i;
+    }
+    return -1;
+}
+
+static void plat_move_soa(float * MU_RESTRICT x, float * MU_RESTRICT dir,
+                          const float * MU_RESTRICT w, const float * MU_RESTRICT speed,
+                          uint32_t count, float dt) {
+    for (uint32_t i = 0; i < count; i++) {
+        float nx = x[i] + dir[i] * speed[i] * dt;
+        float d  = dir[i];
+        if (nx < 4.0f) { nx = 4.0f; d = 1.0f; }
+        else if (nx + w[i] > LOGICAL_W - 4.0f) { nx = LOGICAL_W - 4.0f - w[i]; d = -1.0f; }
+        x[i]   = nx;
+        dir[i] = d;
+    }
+}
+
+static void plat_step_fx_soa(PlatCols cols, float dt) {
+    uint32_t count = *cols.count;
+    float * MU_RESTRICT dip     = cols.dip;
+    float * MU_RESTRICT dip_v   = cols.dip_v;
+    float * MU_RESTRICT tilt    = cols.tilt;
+    float * MU_RESTRICT tilt_v  = cols.tilt_v;
+    float * MU_RESTRICT flash   = cols.hit_flash;
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (flash[i] > 0.0f) flash[i] = fmaxf(0.0f, flash[i] - dt * 4.2f);
+        float acc = -260.0f * dip[i] - 14.0f * dip_v[i];
+        dip_v[i] += acc * dt;
+        dip[i]   += dip_v[i] * dt;
+        if (fabsf(dip[i]) < 0.02f && fabsf(dip_v[i]) < 0.1f) { dip[i] = 0.0f; dip_v[i] = 0.0f; }
+
+        float t_acc = -210.0f * tilt[i] - 13.0f * tilt_v[i];
+        tilt_v[i] += t_acc * dt;
+        tilt[i]   += tilt_v[i] * dt;
+        if (fabsf(tilt[i]) < 0.0005f && fabsf(tilt_v[i]) < 0.005f) { tilt[i] = 0.0f; tilt_v[i] = 0.0f; }
+    }
+}
+
+MU_INLINE void plat_swap_row(PlatCols cols, uint32_t dst, uint32_t last) {
+    cols.x[dst] = cols.x[last]; cols.y[dst] = cols.y[last]; cols.w[dst] = cols.w[last];
+    cols.dip[dst] = cols.dip[last]; cols.dip_v[dst] = cols.dip_v[last];
+    cols.tilt[dst] = cols.tilt[last]; cols.tilt_v[dst] = cols.tilt_v[last];
+    cols.hit_flash[dst] = cols.hit_flash[last];
+}
+
+static void plat_cull_soa(PlatCols cols, float cull_y) {
+    for (int32_t i = (int32_t)*cols.count - 1; i >= 0; i--) {
+        if (cols.y[i] > cull_y) {
+            uint32_t last = --(*cols.count);
+            if ((uint32_t)i != last) plat_swap_row(cols, (uint32_t)i, last);
+        }
+    }
+}
+
+static void kin_part_step_soa(KinPartCols cols, float dt) {
+    uint32_t i = 0;
+    while (i < *cols.count) {
+        float l = cols.life[i] - dt;
+        if (l <= 0.0f) {
+            uint32_t last = --(*cols.count);
+            if (i != last) {
+                cols.x[i] = cols.x[last]; cols.y[i] = cols.y[last];
+                cols.vx[i] = cols.vx[last]; cols.vy[i] = cols.vy[last];
+                cols.rot[i] = cols.rot[last]; cols.vrot[i] = cols.vrot[last];
+                cols.life[i] = cols.life[last]; cols.inv_max_life[i] = cols.inv_max_life[last];
+                cols.size[i] = cols.size[last]; cols.gravity[i] = cols.gravity[last];
+                cols.r[i] = cols.r[last]; cols.g[i] = cols.g[last]; cols.b[i] = cols.b[last]; cols.a[i] = cols.a[last];
+                cols.variant[i] = cols.variant[last];
+            }
+            continue;
+        }
+        cols.life[i] = l;
+        cols.vy[i]  += cols.gravity[i] * dt;
+        cols.x[i]   += cols.vx[i] * dt;
+        cols.y[i]   += cols.vy[i] * dt;
+        cols.rot[i] += cols.vrot[i] * dt;
+        i++;
+    }
+}
+
+static void ring_step_soa(RingTable *rt, float dt) {
+    uint32_t i = 0;
+    while (i < rt->count) {
+        float l = rt->life[i] - dt;
+        if (l <= 0.0f) {
+            uint32_t last = --rt->count;
+            if (i != last) {
+                rt->x[i] = rt->x[last]; rt->y[i] = rt->y[last]; rt->size[i] = rt->size[last];
+                rt->life[i] = rt->life[last]; rt->inv_max_life[i] = rt->inv_max_life[last];
+                rt->r[i] = rt->r[last]; rt->g[i] = rt->g[last]; rt->b[i] = rt->b[last]; rt->a[i] = rt->a[last];
+            }
+            continue;
+        }
+        rt->life[i]  = l;
+        rt->size[i] += 160.0f * dt;
+        i++;
+    }
+}
+
+static void pickup_swap_remove(PickupCols cols, uint32_t i) {
+    uint32_t last = --(*cols.count);
+    if (i != last) {
+        cols.x[i] = cols.x[last]; cols.y[i] = cols.y[last]; cols.bob[i] = cols.bob[last];
+    }
+}
+
+static void pickup_cull_and_bob(PickupCols cols, float cull_y, float dt) {
+    uint32_t i = 0;
+    while (i < *cols.count) {
+        if (cols.y[i] > cull_y) { pickup_swap_remove(cols, i); continue; }
+        cols.bob[i] += dt * 4.2f;
+        i++;
+    }
+}
+
+static float eval_panic(const GameWorld *w) {
+    if (w->mode != MODE_PLAYING || w->vy <= 0.0f || w->shield_t > 0.0f) return 0.0f;
+    float cam_bot    = w->camera_y + w->logical_h;
+    float danger_top = w->camera_y + w->logical_h * 0.80f;
+    return clampf((w->by - danger_top) / fmaxf(cam_bot - danger_top, 1.0f), 0.0f, 1.0f);
+}
+
+static void step_fx(GameWorld *w, float dt) {
+    kin_part_step_soa(KIN_COLS(&w->puffs,  CAP_PUFFS),  dt);
+    kin_part_step_soa(KIN_COLS(&w->sparks, CAP_SPARKS), dt);
+    kin_part_step_soa(KIN_COLS(&w->shards, CAP_SHARDS), dt);
+    ring_step_soa(&w->rings, dt);
+
+    uint32_t fi = 0;
+    while (fi < w->floats.count) {
+        float l = w->floats.life[fi] - dt;
+        if (l <= 0.0f) {
+            uint32_t last = --w->floats.count;
+            if (fi != last) {
+                w->floats.x[fi] = w->floats.x[last]; w->floats.y[fi] = w->floats.y[last];
+                w->floats.life[fi] = w->floats.life[last]; w->floats.inv_max_life[fi] = w->floats.inv_max_life[last];
+                w->floats.scale[fi] = w->floats.scale[last];
+                w->floats.r[fi] = w->floats.r[last]; w->floats.g[fi] = w->floats.g[last]; w->floats.b[fi] = w->floats.b[last];
+                memcpy(w->floats.text[fi], w->floats.text[last], sizeof w->floats.text[fi]);
+            }
+            continue;
+        }
+        w->floats.life[fi] = l;
+        w->floats.y[fi]   -= 48.0f * dt;
+        fi++;
+    }
+
+    plat_step_fx_soa(cols_solid(&w->solid),     dt);
+    plat_step_fx_soa(cols_moving(&w->moving),   dt);
+    plat_step_fx_soa(cols_spring(&w->spring),   dt);
+    plat_step_fx_soa(cols_crumble(&w->crumble), dt);
+    plat_step_fx_soa(cols_elev(&w->elev),       dt);
+    plat_step_fx_soa(cols_flip(&w->flip),       dt);
+    for (uint32_t i = 0; i < w->spring.count; i++) {
+        if (w->spring.anim[i] > 0.0f) w->spring.anim[i] = fmaxf(0.0f, w->spring.anim[i] - dt * 2.3f);
+    }
+
+    if (w->shake_mag > 0.0f) {
+        w->shake_mag = fmaxf(0.0f, w->shake_mag - dt * 38.0f);
+        w->shake_x = (rng_f(w) * 2.0f - 1.0f) * w->shake_mag;
+        w->shake_y = (rng_f(w) * 2.0f - 1.0f) * w->shake_mag;
+    } else {
+        w->shake_x = w->shake_y = 0.0f;
+    }
+    if (w->flash > 0.0f)          w->flash = fmaxf(0.0f, w->flash - dt * 2.6f);
+    if (w->bloom_boost > 0.0f)    w->bloom_boost = fmaxf(0.0f, w->bloom_boost - dt * 3.2f);
+    if (w->wrap_fx_t > 0.0f)      w->wrap_fx_t = fmaxf(0.0f, w->wrap_fx_t - dt * 3.8f);
+    if (w->banner_t > 0.0f)       w->banner_t = fmaxf(0.0f, w->banner_t - dt);
+    if (w->life_pop_t > 0.0f)     w->life_pop_t = fmaxf(0.0f, w->life_pop_t - dt * 3.5f);
+    if (w->score_pop > 0.0f)      w->score_pop = fmaxf(0.0f, w->score_pop - dt * 4.0f);
+}
+
+static void trigger_wrap_fx(GameWorld *w, AudioSys *au) {
+    w->wrap_fx_t = 1.0f;
+    w->wrap_fx_y = w->by;
+    spawn_ring(w, 2.0f,             w->by, 12.0f, 0.24f, 1.0f, 0.92f, 0.62f, 0.60f);
+    spawn_ring(w, LOGICAL_W - 2.0f, w->by, 12.0f, 0.24f, 1.0f, 0.92f, 0.62f, 0.60f);
+    audio_play(au, SND_WRAP, 1.0f);
+}
+
+static void trigger_wall_bonk(GameWorld *w, AudioSys *au, float wall_x, float in_dir) {
+    if (fabsf(w->vx) < 35.0f) return;
+    w->squash_x = fminf(w->squash_x, 0.84f);
+    w->squash_y = fmaxf(w->squash_y, 1.16f);
+    add_shake(w, 0.85f);
+    for (int k = 0; k < 3; k++) {
+        spawn_kin_part(KIN_COLS(&w->puffs, CAP_PUFFS), w, wall_x, w->by + (rng_f(w) - 0.5f) * 10.0f,
+                       in_dir * (35.0f + 65.0f * rng_f(w)), -35.0f - 55.0f * rng_f(w),
+                       8.0f + 4.0f * rng_f(w), 0.24f, 0.0f, 0.96f, 0.95f, 0.90f, 0.72f, 0u);
+    }
+    audio_play(au, SND_BONK, 1.0f);
+}
+
+static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *native, float dt) {
+    w->time += dt;
+    w->prev_bx = w->bx;
+    w->prev_by = w->by;
+    w->prev_camera_y = w->camera_y;
+
+    if (w->happy_t > 0.0f)      w->happy_t = fmaxf(0.0f, w->happy_t - dt);
+    if (w->moon_t > 0.0f)       w->moon_t = fmaxf(0.0f, w->moon_t - dt);
+    if (w->gust_t > 0.0f)       w->gust_t = fmaxf(0.0f, w->gust_t - dt);
+    if (w->frost_t > 0.0f)      w->frost_t = fmaxf(0.0f, w->frost_t - dt);
+    if (w->magnet_t > 0.0f)     w->magnet_t = fmaxf(0.0f, w->magnet_t - dt);
+    if (w->shield_t > 0.0f)     w->shield_t = fmaxf(0.0f, w->shield_t - dt);
+    if (w->life_invuln_t > 0.0f) w->life_invuln_t = fmaxf(0.0f, w->life_invuln_t - dt);
+    w->blink_t -= dt;
+    if (w->blink_t < -0.11f) w->blink_t = 2.4f + 2.6f * rng_f(w);
+
+    bool wrap_on = save_wrap(&w->save);
+    if (w->has_touch) {
+        w->touch_hint_a = fmaxf(0.0f, w->touch_hint_a - dt * 3.5f);
+        float target;
+        if (wrap_on && w->touch_x <= 24.0f && w->touch_x <= w->bx + 2.0f) {
+            target = -MAX_VX;
+        } else if (wrap_on && w->touch_x >= LOGICAL_W - 24.0f && w->touch_x >= w->bx - 2.0f) {
+            target = MAX_VX;
+        } else {
+            target = clampf((w->touch_x - w->bx) * 9.0f, -MAX_VX, MAX_VX);
+        }
+        w->vx += (target - w->vx) * fminf(1.0f, dt * (w->frost_t > 0.0f ? 8.0f : 18.0f));
+    } else {
+        w->vx *= powf(0.86f, dt * 60.0f);
+    }
+    if (w->gust_t > 0.0f) w->vx += w->gust_dir * 90.0f * dt;
+    w->vx = clampf(w->vx, -MAX_VX, MAX_VX);
+
+    float prev_y = w->by;
+    if (w->angry_t > 0.0f) {
+        w->angry_t = fmaxf(0.0f, w->angry_t - dt);
+        w->vy += (-1120.0f - w->vy) * fminf(1.0f, dt * 14.0f);
+        w->shake_mag = fmaxf(w->shake_mag, 1.3f);
+        w->angry_fx_t += dt;
+        if (w->angry_fx_t >= 0.038f) {
+            w->angry_fx_t = 0.0f;
+            spawn_kin_part(KIN_COLS(&w->sparks, CAP_SPARKS), w,
+                           w->bx + (rng_f(w) - 0.5f) * 20.0f, w->by + 10.0f + rng_f(w) * 8.0f,
+                           (rng_f(w) - 0.5f) * 80.0f, 90.0f + rng_f(w) * 110.0f,
+                           7.0f + rng_f(w) * 5.0f, 0.34f, 0.0f,
+                           1.0f, 0.48f + 0.38f * rng_f(w), 0.24f, 0.92f, 0u);
+        }
+    } else {
+        w->vy += GRAVITY * (w->moon_t > 0.0f ? 0.75f : 1.0f) * dt;
+    }
+    w->bx += w->vx * dt;
+    w->by += w->vy * dt;
+    w->spin += (w->vx / BALL_R) * dt;
+
+    if (wrap_on) {
+        if (w->bx < 0.0f)          { w->bx += LOGICAL_W; trigger_wrap_fx(w, au); }
+        else if (w->bx >= LOGICAL_W) { w->bx -= LOGICAL_W; trigger_wrap_fx(w, au); }
+    } else {
+        if (w->bx < BALL_R) {
+            w->bx = BALL_R;
+            if (w->vx < 0.0f) { trigger_wall_bonk(w, au, 2.0f, 1.0f); w->vx = -w->vx * 0.4f; }
+        } else if (w->bx > LOGICAL_W - BALL_R) {
+            w->bx = LOGICAL_W - BALL_R;
+            if (w->vx > 0.0f) { trigger_wall_bonk(w, au, LOGICAL_W - 2.0f, -1.0f); w->vx = -w->vx * 0.4f; }
+        }
+    }
+
+    for (int i = (int)TRAIL_LEN - 1; i >= 1; i--) {
+        w->trail_x[i] = w->trail_x[i - 1];
+        w->trail_y[i] = w->trail_y[i - 1];
+    }
+    w->trail_x[0] = w->bx; w->trail_y[0] = w->by;
+    if (w->trail_n < TRAIL_LEN) w->trail_n++;
+
+    if (w->combo >= 5) {
+        w->streak_spark_t += dt;
+        float interval = (w->combo >= 10) ? 0.055f : 0.090f;
+        if (w->streak_spark_t >= interval) {
+            w->streak_spark_t = 0.0f;
+            float sg = (w->combo >= 10) ? 0.92f : 0.82f;
+            float sb = (w->combo >= 10) ? 0.56f : 0.40f;
+            spawn_kin_part(KIN_COLS(&w->sparks, CAP_SPARKS), w,
+                           w->bx + (rng_f(w) - 0.5f) * 18.0f, w->by + 8.0f + (rng_f(w) - 0.5f) * 8.0f,
+                           (rng_f(w) - 0.5f) * 46.0f, 38.0f + rng_f(w) * 48.0f,
+                           6.0f + rng_f(w) * 4.5f, 0.36f, 0.0f, 1.0f, sg, sb, 0.85f, 0u);
+        }
+    } else {
+        w->streak_spark_t = 0.0f;
+    }
+
+    /* Update moving platforms in a single dense SoA pass */
+    plat_move_soa(w->moving.x, w->moving.dir, w->moving.w, w->moving.speed, w->moving.count, dt);
+
+    /* Elevator tiles: vertical sine around base_y. */
+    for (uint32_t ei = 0; ei < w->elev.count; ei++) {
+        w->elev.phase[ei] += dt * w->elev.speed[ei];
+        w->elev.y[ei] = w->elev.base_y[ei] + sinf(w->elev.phase[ei]) * w->elev.amp[ei];
+    }
+    /* Phase/flip cycles quicken with Ascension level. */
+    float asc_now = (float)ascension_at_m(w->max_height * 0.1f);
+    float ph_scale = 1.0f / (1.0f + asc_now * 0.07f);
+    float flip_scale = 1.0f / (1.0f + asc_now * 0.06f);
+    float flip_hazard_at = 2.9f * flip_scale;
+    /* Phase tiles: 1.6s solid -> 0.45s shimmer -> 1.1s ghost (y hidden = no collision). */
+    for (uint32_t pi = 0; pi < w->solid.count; pi++) {
+        if (w->solid.variant[pi] != 4u) continue;
+        w->solid.phase[pi] += dt;
+        float cyc = 3.15f * ph_scale;
+        if (w->solid.phase[pi] >= cyc) w->solid.phase[pi] -= cyc;
+        w->solid.y[pi] = (w->solid.phase[pi] >= 2.05f * ph_scale) ? 1.0e6f : w->solid.base_y[pi];
+    }
+    /* Flip tiles: 2.4s safe -> 0.5s warning -> hazard (y hidden; hazard checked below). */
+    for (uint32_t fi = 0; fi < w->flip.count; fi++) {
+        w->flip.phase[fi] += dt;
+        float cyc = 4.5f * flip_scale;
+        if (w->flip.phase[fi] >= cyc) w->flip.phase[fi] -= cyc;
+        w->flip.y[fi] = (w->flip.phase[fi] >= flip_hazard_at) ? 1.0e6f : w->flip.base_y[fi];
+    }
+
+    /* Speed streaks + wind audio while rocketing upward. */
+    if (w->vy < -1000.0f) {
+        w->wind_t -= dt;
+        if (w->wind_t <= 0.0f) {
+            w->wind_t = 0.28f;
+            audio_play(au, SND_WIND, clampf((-w->vy - 1000.0f) / 600.0f, 0.0f, 1.0f));
+            spawn_kin_part(KIN_COLS(&w->sparks, CAP_SPARKS), w,
+                           w->bx + (rng_f(w) - 0.5f) * 34.0f, w->by + 16.0f,
+                           -w->vx * 0.15f, 260.0f + rng_f(w) * 120.0f,
+                           11.0f, 0.30f, 0.0f, 1.0f, 0.97f, 0.88f, 0.75f, 0u);
+        }
+    }
+
+    /* One-way platform landing test (outer vy > 0 check removes branch inside table scans) */
+    if (w->vy > 0.0f) {
+        int32_t hi = plat_find_hit_soa(w->spring.x, w->spring.y, w->spring.w, w->spring.count, w->bx, prev_y, w->by, wrap_on);
+        if (hi >= 0) {
+            uint32_t idx = (uint32_t)hi;
+            w->by = w->spring.y[idx] - BALL_R;
+            apply_common_landing(w, au, cols_spring(&w->spring), idx, true, false);
+        } else if ((hi = plat_find_hit_soa(w->solid.x, w->solid.y, w->solid.w, w->solid.count, w->bx, prev_y, w->by, wrap_on)) >= 0) {
+            uint32_t idx = (uint32_t)hi;
+            w->by = w->solid.y[idx] - BALL_R;
+            apply_common_landing(w, au, cols_solid(&w->solid), idx, false, false);
+            spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, w->bx, w->solid.y[idx], 0.85f, 0.96f, 0.88f, 7, 145.0f, true, true);
+            if (w->solid.variant[idx] == 3u) { /* frost: slippery skate */
+                w->frost_t = 0.55f;
+                spawn_float(w, w->bx, w->solid.y[idx] - 30.0f, "FROST!", 0.65f, 0.90f, 1.0f, 1.05f);
+                spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->solid.y[idx], 0.70f, 0.92f, 1.0f, 8, 210.0f, true, false);
+                audio_play(au, SND_BONK, 1.8f);
+            } else if (w->solid.variant[idx] == 6u) { /* chevron conveyor kick */
+                w->vx = clampf(w->vx + 240.0f, -MAX_VX, MAX_VX);
+                spawn_float(w, w->bx, w->solid.y[idx] - 30.0f, "ZOOM!", 0.65f, 0.92f, 1.0f, 1.05f);
+            }
+        } else if ((hi = plat_find_hit_soa(w->moving.x, w->moving.y, w->moving.w, w->moving.count, w->bx, prev_y, w->by, wrap_on)) >= 0) {
+            uint32_t idx = (uint32_t)hi;
+            w->by = w->moving.y[idx] - BALL_R;
+            apply_common_landing(w, au, cols_moving(&w->moving), idx, false, false);
+            spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, w->bx, w->moving.y[idx], 0.74f, 0.88f, 1.0f, 7, 150.0f, true, true);
+        } else if ((hi = plat_find_hit_soa(w->crumble.x, w->crumble.y, w->crumble.w, w->crumble.count, w->bx, prev_y, w->by, wrap_on)) >= 0) {
+            uint32_t idx = (uint32_t)hi;
+            float cx = w->bx, cy = w->crumble.y[idx];
+            float px = w->crumble.x[idx], pw = w->crumble.w[idx];
+            w->by = cy - BALL_R;
+            apply_common_landing(w, au, cols_crumble(&w->crumble), idx, false, true);
+            if (w->shield_t > 0.0f) {
+                spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, cx, cy, 1.0f, 0.90f, 0.52f, 8, 160.0f, true, true);
+            } else {
+                w->bloom_boost = fmaxf(w->bloom_boost, 0.25f);
+                audio_play(au, SND_CRUMBLE, 1.0f);
+                spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, cx, cy, 0.92f, 0.72f, 0.62f, 10, 180.0f, true, true);
+                for (int k = 0; k < 4; k++) {
+                    float sx = px + pw * (0.18f + 0.21f * (float)k);
+                    float svx = ((float)k - 1.5f) * 68.0f + (rng_f(w) - 0.5f) * 40.0f;
+                    float svy = -70.0f - rng_f(w) * 90.0f;
+                    spawn_kin_part(KIN_COLS(&w->shards, CAP_SHARDS), w, sx, cy + 5.0f, svx, svy,
+                                   16.0f, 0.72f, 980.0f, 1, 1, 1, 1, (uint8_t)(k & 1));
+                }
+                /* Existence-based deletion: unbroken rows only live in CrumblePlats */
+                uint32_t last = --w->crumble.count;
+                if (idx != last) plat_swap_row(cols_crumble(&w->crumble), idx, last);
+            }
+        } else if ((hi = plat_find_hit_soa(w->elev.x, w->elev.y, w->elev.w, w->elev.count, w->bx, prev_y, w->by, wrap_on)) >= 0) {
+            uint32_t idx = (uint32_t)hi;
+            w->by = w->elev.y[idx] - BALL_R;
+            apply_common_landing(w, au, cols_elev(&w->elev), idx, false, false);
+            spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, w->bx, w->elev.y[idx], 1.0f, 0.94f, 0.78f, 6, 150.0f, true, true);
+        } else if ((hi = plat_find_hit_soa(w->flip.x, w->flip.y, w->flip.w, w->flip.count, w->bx, prev_y, w->by, wrap_on)) >= 0) {
+            uint32_t idx = (uint32_t)hi;
+            w->by = w->flip.y[idx] - BALL_R;
+            apply_common_landing(w, au, cols_flip(&w->flip), idx, false, false);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->flip.y[idx], 0.72f, 0.62f, 1.0f, 7, 180.0f, true, false);
+        }
+    }
+
+    /* Flip-tile hazard touch: falling onto the lava side costs a life
+       (or smashes for +150 while shielded/angry). Routes through the
+       fall-out rescue below by dropping the ball off-screen. */
+    if (w->vy > 0.0f && w->life_invuln_t <= 0.0f) {
+        for (uint32_t fi = 0; fi < w->flip.count; fi++) {
+            if (w->flip.phase[fi] < flip_hazard_at) continue;
+            float byy = w->flip.base_y[fi];
+            bool crossed = (prev_y + BALL_R <= byy + 6.0f) && (w->by + BALL_R >= byy);
+            float fdx = fabsf(w->bx - (w->flip.x[fi] + w->flip.w[fi] * 0.5f));
+            if (wrap_on && fdx > LOGICAL_W * 0.5f) fdx = LOGICAL_W - fdx;
+            if (crossed && fdx < w->flip.w[fi] * 0.5f + BALL_R * 0.6f) {
+                float fcx = w->flip.x[fi] + w->flip.w[fi] * 0.5f;
+                if (w->shield_t > 0.0f || w->angry_t > 0.0f) {
+                    w->bonus_score += 150;
+                    w->vy = BOUNCE_VY * 1.1f;
+                    w->by = byy - BALL_R;
+                    spawn_float(w, fcx, byy - 30.0f, "SMASH +150!", 1.0f, 0.62f, 0.40f, 1.2f);
+                    spawn_burst(KIN_COLS(&w->shards, CAP_SHARDS), w, fcx, byy, 1.0f, 0.55f, 0.30f, 10, 280.0f, true, false);
+                    spawn_ring(w, fcx, byy, 22.0f, 0.36f, 1.0f, 0.55f, 0.30f, 0.9f);
+                    add_shake(w, 5.0f);
+                    audio_play(au, SND_BONK, 0.8f);
+                } else {
+                    spawn_float(w, fcx, byy - 30.0f, "OUCH!", 1.0f, 0.45f, 0.27f, 1.2f);
+                    w->by = w->camera_y + w->logical_h + 60.0f;
+                    w->vy = 600.0f;
+                }
+                w->flip.phase[fi] = 0.0f;
+                w->flip.y[fi] = w->flip.base_y[fi];
+                break;
+            }
+        }
+    }
+
+    /* Star Bumper orbs: 360-degree mid-air saver. */
+    {
+        float br2 = (BALL_R + 24.0f) * (BALL_R + 24.0f);
+        for (int32_t i = (int32_t)w->bumps.count - 1; i >= 0; i--) {
+            uint32_t ui = (uint32_t)i;
+            w->bumps.bob[ui] += dt * 4.2f;
+            float dx = w->bumps.x[ui] - w->bx, dy = w->bumps.y[ui] - w->by;
+            if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+            if (dx * dx + dy * dy < br2) {
+                float px = w->bumps.x[ui], py = w->bumps.y[ui];
+                pickup_swap_remove(cols_power(&w->bumps), ui);
+                w->vy = BOUNCE_VY * 1.05f;
+                w->bonus_score += 75;
+                w->squash_x = 1.40f; w->squash_y = 0.60f;
+                w->happy_t = 0.6f;
+                add_shake(w, 4.5f);
+                w->flash = fmaxf(w->flash, 0.08f);
+                w->bloom_boost = fmaxf(w->bloom_boost, 0.7f);
+                spawn_ring(w, px, py, 26.0f, 0.38f, 0.75f, 0.88f, 1.0f, 0.9f);
+                spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, px, py, 0.75f, 0.88f, 1.0f, 14, 320.0f, false, false);
+                spawn_float(w, px, py - 24.0f, "STAR +75!", 0.75f, 0.88f, 1.0f, 1.15f);
+                audio_play(au, SND_STREAK, 1.6f);
+            }
+        }
+    }
+
+    /* Angry gem magnet & collection over contiguous GemTable */
+    float hit_r2 = (BALL_R + 14.0f) * (BALL_R + 14.0f);
+    for (int32_t i = (int32_t)w->gems.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->gems.bob[ui] += dt * 4.2f;
+        float dx = w->gems.x[ui] - w->bx;
+        float dy = w->gems.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        float d2 = dx * dx + dy * dy;
+        if ((w->angry_t > 0.0f || w->magnet_t > 0.0f) && d2 < 92.0f * 92.0f && d2 > 4.0f) {
+            float inv = 480.0f * dt / sqrtf(d2);
+            w->gems.x[ui] -= dx * inv;
+            w->gems.y[ui] -= dy * inv;
+        }
+        if (d2 < hit_r2) {
+            float gx = w->gems.x[ui], gy = w->gems.y[ui];
+            pickup_swap_remove(cols_gems(&w->gems), ui);
+            int32_t pts = (w->angry_t > 0.0f) ? 100 : 50;
+            if (w->angry_t > 0.0f) w->bonus_score += 50;
+            w->gem_score += 50;
+            w->run_gems++;
+            w->run_coins++;
+            w->score_pop = 1.0f;
+            w->flash = fmaxf(w->flash, 0.05f);
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.55f);
+            spawn_ring(w, gx, gy, 14.0f, 0.30f, 1.0f, 0.85f, 0.35f, 0.9f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, gx, gy, 1.0f, 0.86f, 0.38f, 12, 250.0f, false, false);
+            spawn_float(w, gx, gy - 12.0f, (pts == 100) ? "+100" : "+50", 1.0f, 0.88f, 0.38f, 1.0f);
+            add_shake(w, 2.8f);
+            audio_play(au, SND_GEM, 1.0f);
+        }
+    }
+
+    /* Chilis (Angry Mode) — runs 0 iterations when none exist */
+    for (int32_t i = (int32_t)w->chilis.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->chilis.bob[ui] += dt * 4.2f;
+        float dx = w->chilis.x[ui] - w->bx, dy = w->chilis.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->chilis.x[ui], py = w->chilis.y[ui];
+            pickup_swap_remove(cols_power(&w->chilis), ui);
+            w->angry_t = 4.0f; w->angry_fx_t = 0.0f;
+            w->run_chilis++;
+            w->vy = fminf(w->vy, -1040.0f);
+            w->squash_x = 0.80f; w->squash_y = 1.24f; w->happy_t = 0.0f;
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.85f);
+            add_shake(w, 8.0f);
+            spawn_ring(w, px, py, 24.0f, 0.38f, 1.0f, 0.45f, 0.24f, 0.90f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, px, py, 1.0f, 0.56f, 0.24f, 18, 380.0f, true, false);
+            spawn_float(w, px, py - 18.0f, "ANGRY 2X!", 1.0f, 0.52f, 0.28f, 1.22f);
+            audio_play(au, SND_ANGRY, 1.0f);
+        }
+    }
+
+    /* Shields (Protected Mode) */
+    for (int32_t i = (int32_t)w->shields.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->shields.bob[ui] += dt * 4.2f;
+        float dx = w->shields.x[ui] - w->bx, dy = w->shields.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->shields.x[ui], py = w->shields.y[ui];
+            pickup_swap_remove(cols_power(&w->shields), ui);
+            w->shield_t = 9.0f;
+            w->happy_t = fmaxf(w->happy_t, 0.55f);
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.55f);
+            add_shake(w, 3.5f);
+            spawn_ring(w, px, py, 22.0f, 0.36f, 1.0f, 0.88f, 0.44f, 0.90f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, px, py, 1.0f, 0.90f, 0.48f, 14, 280.0f, true, false);
+            spawn_float(w, px, py - 16.0f, "SHIELD!", 1.0f, 0.92f, 0.48f, 1.18f);
+            audio_play(au, SND_SHIELD, 1.0f);
+        }
+    }
+
+    /* Life Refills */
+    for (int32_t i = (int32_t)w->hearts.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->hearts.bob[ui] += dt * 4.2f;
+        float dx = w->hearts.x[ui] - w->bx, dy = w->hearts.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->hearts.x[ui], py = w->hearts.y[ui];
+            pickup_swap_remove(cols_power(&w->hearts), ui);
+            if (w->lives < MAX_LIVES) {
+                w->lives++; w->life_pop_t = 1.0f;
+                spawn_float(w, px, py - 16.0f, "+1 LIFE!", 1.0f, 0.56f, 0.54f, 1.20f);
+            } else {
+                w->bonus_score += 100;
+                spawn_float(w, px, py - 16.0f, "+100", 1.0f, 0.72f, 0.60f, 1.15f);
+            }
+            w->happy_t = fmaxf(w->happy_t, 0.60f);
+            w->score_pop = 1.0f;
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.55f);
+            add_shake(w, 3.0f);
+            spawn_ring(w, px, py, 22.0f, 0.36f, 1.0f, 0.48f, 0.46f, 0.90f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, px, py, 1.0f, 0.52f, 0.48f, 14, 280.0f, true, false);
+            audio_play(au, SND_LIFE_UP, 1.0f);
+        }
+    }
+
+    /* Magnets: timed gem attraction (angry-mode pull on a timer). */
+    for (int32_t i = (int32_t)w->magnets.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->magnets.bob[ui] += dt * 4.2f;
+        float dx = w->magnets.x[ui] - w->bx, dy = w->magnets.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->magnets.x[ui], py = w->magnets.y[ui];
+            pickup_swap_remove(cols_power(&w->magnets), ui);
+            w->magnet_t = 6.0f;
+            spawn_float(w, px, py - 18.0f, "MAGNET!", 0.55f, 0.72f, 1.0f, 1.18f);
+            spawn_ring(w, px, py, 22.0f, 0.36f, 0.55f, 0.72f, 1.0f, 0.9f);
+            add_shake(w, 3.0f);
+            audio_play(au, SND_SHIELD, 1.4f);
+        }
+    }
+
+    /* Coins: shop currency pickups. */
+    for (int32_t i = (int32_t)w->coins_tbl.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->coins_tbl.bob[ui] += dt * 4.2f;
+        float dx = w->coins_tbl.x[ui] - w->bx, dy = w->coins_tbl.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->coins_tbl.x[ui], py = w->coins_tbl.y[ui];
+            pickup_swap_remove(cols_power(&w->coins_tbl), ui);
+            w->run_coins += 5;
+            spawn_float(w, px, py - 16.0f, "+5 COINS", 1.0f, 0.84f, 0.30f, 1.1f);
+            spawn_ring(w, px, py, 16.0f, 0.30f, 1.0f, 0.84f, 0.30f, 0.9f);
+            audio_play(au, SND_GEM, 1.5f);
+        }
+    }
+
+    /* Treasure chests: jackpot coin pickups past 2000m. */
+    for (int32_t i = (int32_t)w->chests.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->chests.bob[ui] += dt * 4.2f;
+        float dx = w->chests.x[ui] - w->bx, dy = w->chests.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->chests.x[ui], py = w->chests.y[ui];
+            pickup_swap_remove(cols_power(&w->chests), ui);
+            w->run_coins += 25;
+            w->bonus_score += 100;
+            spawn_float(w, px, py - 18.0f, "JACKPOT +25!", 1.0f, 0.84f, 0.30f, 1.2f);
+            spawn_ring(w, px, py, 24.0f, 0.40f, 1.0f, 0.84f, 0.30f, 0.9f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, px, py, 1.0f, 0.84f, 0.30f, 16, 300.0f, false, false);
+            add_shake(w, 4.0f);
+            audio_play(au, SND_STREAK, 1.8f);
+        }
+    }
+
+    /* Portals: warp 100m upward past 10000m altitude. */
+    for (int32_t i = (int32_t)w->portals.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->portals.bob[ui] += dt * 4.2f;
+        float dx = w->portals.x[ui] - w->bx, dy = w->portals.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->portals.x[ui];
+            pickup_swap_remove(cols_power(&w->portals), ui);
+            w->by -= 1000.0f;
+            w->prev_by = w->by;
+            w->vy = BOUNCE_VY * 1.2f;
+            w->camera_y = w->by - w->logical_h * 0.44f;
+            w->prev_camera_y = w->camera_y;
+            spawn_float(w, px, w->by - 24.0f, "PORTAL +100M!", 0.70f, 0.85f, 1.0f, 1.2f);
+            spawn_ring(w, px, w->by, 30.0f, 0.42f, 0.70f, 0.85f, 1.0f, 0.9f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, px, w->by, 0.70f, 0.85f, 1.0f, 16, 340.0f, false, false);
+            w->flash = fmaxf(w->flash, 0.12f);
+            audio_play(au, SND_WIND, 1.0f);
+        }
+    }
+
+    /* Moon tokens: trigger Moon Drift (low gravity) on demand. */
+    for (int32_t i = (int32_t)w->moons.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->moons.bob[ui] += dt * 4.2f;
+        float dx = w->moons.x[ui] - w->bx, dy = w->moons.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy < hit_r2) {
+            float px = w->moons.x[ui], py = w->moons.y[ui];
+            pickup_swap_remove(cols_power(&w->moons), ui);
+            w->moon_t = 12.0f;
+            spawn_float(w, px, py - 18.0f, "MOON DRIFT!", 0.85f, 0.90f, 1.0f, 1.18f);
+            spawn_ring(w, px, py, 22.0f, 0.36f, 0.85f, 0.90f, 1.0f, 0.9f);
+            audio_play(au, SND_STREAK, 1.1f);
+        }
+    }
+
+    /* Ambient theme particles drifting through the view. */
+    w->ambient_t += dt;
+    if (w->ambient_t >= 0.14f) {
+        w->ambient_t = 0.0f;
+        int theme = season_at(w->max_height);
+        float ar = 1.0f, ag = 0.95f, ab = 0.75f, vy0;
+        KinPartCols cols;
+        switch (theme) {
+            case 1:  ar = 0.95f; ag = 0.98f; ab = 1.00f; vy0 = -30.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* snow */
+            case 2:  ar = 1.00f; ag = 0.72f; ab = 0.88f; vy0 = -26.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* petals */
+            case 3:  ar = 1.00f; ag = 0.58f; ab = 0.25f; vy0 = -30.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* leaves */
+            case 4:  ar = 0.70f; ag = 0.88f; ab = 0.95f; vy0 = 240.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* rain */
+            case 5:  ar = 0.98f; ag = 0.85f; ab = 0.55f; vy0 = -22.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* sand */
+            case 6:  ar = 1.00f; ag = 0.55f; ab = 0.20f; vy0 = -70.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* embers */
+            case 7:  ar = 0.70f; ag = 0.95f; ab = 0.65f; vy0 = -24.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* pollen */
+            case 8:  ar = 0.85f; ag = 0.85f; ab = 0.82f; vy0 = -18.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* dust */
+            case 9:  ar = 0.75f; ag = 0.85f; ab = 1.00f; vy0 = -36.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* crystal sparkle */
+            case 10: ar = 0.85f; ag = 0.92f; ab = 1.00f; vy0 = -30.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* star motes */
+            default: ar = 1.00f; ag = 0.95f; ab = 0.75f; vy0 = -34.0f; cols = KIN_COLS(&w->puffs, CAP_PUFFS); break; /* meadow pollen */
+        }
+        float py2 = (theme == 4) ? (w->camera_y - 16.0f) : (w->camera_y + w->logical_h + 16.0f);
+        spawn_kin_part(cols, w,
+                       rng_f(w) * LOGICAL_W, py2,
+                       (rng_f(w) - 0.5f) * 26.0f, vy0 - rng_f(w) * 40.0f,
+                       4.5f + rng_f(w) * 3.5f, 1.6f, 0.0f, ar, ag, ab, 0.55f, 0u);
+    }
+
+    /* Rain events: alternating gem rain / hazard shard rain (alt-gated). */
+    if (w->rain_t > 0.0f) {
+        w->rain_t -= dt;
+        if (w->rain_kind == 1u) {
+            w->rain_spawn_t -= dt;
+            if (w->rain_spawn_t <= 0.0f && w->hazards.count < CAP_RAIN) {
+                w->rain_spawn_t = 0.24f;
+                uint32_t hi2 = w->hazards.count++;
+                w->hazards.x[hi2]  = 14.0f + rng_f(w) * (LOGICAL_W - 28.0f);
+                w->hazards.y[hi2]  = w->camera_y - 34.0f;
+                w->hazards.vy[hi2] = 320.0f + rng_f(w) * 140.0f;
+            }
+        }
+    } else {
+        /* Rotating event scheduler: gem rain -> shard rain -> moon drift -> solar wind. */
+        w->rain_wait -= dt;
+        if (w->rain_wait <= 0.0f && w->max_height > 20000.0f) {
+            w->rain_wait = 30.0f + rng_f(w) * 18.0f;
+            uint8_t ev = (uint8_t)(w->event_idx++ % 4u);
+            if (ev == 0u) {
+                if (w->banner_t < 0.25f) { w->banner_t = 2.0f; w->banner_kind = 0; snprintf(w->banner_text, sizeof w->banner_text, "GEM RAIN!"); }
+                for (int k = 0; k < 10; k++) {
+                    float gx = 30.0f + (float)k * ((LOGICAL_W - 60.0f) / 9.0f);
+                    float gy = w->by - 230.0f - sinf((float)k * 0.7f) * 26.0f;
+                    pickup_push(cols_gems(&w->gems), w, gx, gy);
+                }
+                audio_play(au, SND_STREAK, 1.3f);
+            } else if (ev == 1u) {
+                w->rain_t = 6.0f;
+                w->rain_spawn_t = 0.0f;
+                w->rain_kind = 1u;
+                if (w->banner_t < 0.25f) { w->banner_t = 2.2f; w->banner_kind = 1; snprintf(w->banner_text, sizeof w->banner_text, "SHARD RAIN!"); }
+                audio_play(au, SND_LIFE_LOST, 1.2f);
+            } else if (ev == 2u) {
+                w->moon_t = 12.0f;
+                if (w->banner_t < 0.25f) { w->banner_t = 2.2f; w->banner_kind = 0; snprintf(w->banner_text, sizeof w->banner_text, "MOON DRIFT!"); }
+                audio_play(au, SND_STREAK, 1.1f);
+            } else {
+                w->gust_t = 8.0f;
+                w->gust_dir = (rng_f(w) < 0.5f) ? -1.0f : 1.0f;
+                if (w->banner_t < 0.25f) { w->banner_t = 2.2f; w->banner_kind = 0; snprintf(w->banner_text, sizeof w->banner_text, "SOLAR WIND!"); }
+                audio_play(au, SND_WIND, 1.0f);
+            }
+        }
+    }
+    /* Hazard shards: fall, cull, hit test. */
+    for (int32_t i = (int32_t)w->hazards.count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        w->hazards.y[ui] += w->hazards.vy[ui] * dt;
+        float dx = w->hazards.x[ui] - w->bx, dy = w->hazards.y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        bool dead = (w->hazards.y[ui] > w->camera_y + w->logical_h + 60.0f);
+        if (!dead && dx * dx + dy * dy < (BALL_R + 13.0f) * (BALL_R + 13.0f)) {
+            dead = true;
+            if (w->shield_t > 0.0f || w->angry_t > 0.0f) {
+                spawn_burst(KIN_COLS(&w->shards, CAP_SHARDS), w, w->hazards.x[ui], w->hazards.y[ui], 0.75f, 0.88f, 1.0f, 6, 220.0f, true, false);
+                spawn_float(w, w->hazards.x[ui], w->hazards.y[ui] - 14.0f, "BLOCKED!", 0.75f, 0.92f, 1.0f, 1.05f);
+            } else if (w->life_invuln_t <= 0.0f) {
+                spawn_float(w, w->bx, w->by - 28.0f, "SHARD!", 1.0f, 0.55f, 0.35f, 1.15f);
+                w->by = w->camera_y + w->logical_h + 60.0f;
+                w->vy = 600.0f;
+            }
+        }
+        if (dead) {
+            uint32_t last = --w->hazards.count;
+            if (ui != last) {
+                w->hazards.x[ui] = w->hazards.x[last];
+                w->hazards.y[ui] = w->hazards.y[last];
+                w->hazards.vy[ui] = w->hazards.vy[last];
+            }
+        }
+    }
+
+    float target_cam = w->by - w->logical_h * 0.44f;
+    if (target_cam < w->camera_y) w->camera_y += (target_cam - w->camera_y) * fminf(1.0f, dt * 10.0f);
+
+    float prev_max_h = w->max_height;
+    w->max_height = fmaxf(w->max_height, -w->by);
+    if (w->angry_t > 0.0f && w->max_height > prev_max_h) {
+        int32_t d_alt = (int32_t)(w->max_height / 10.0f) - (int32_t)(prev_max_h / 10.0f);
+        if (d_alt > 0) w->bonus_score += d_alt;
+    }
+    int32_t prev_hundreds = w->score / 100;
+    w->score = (int32_t)(w->max_height / 10.0f) + w->gem_score + w->bonus_score;
+    if (w->score / 100 > prev_hundreds) {
+        w->score_pop = 1.0f;
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.40f);
+    }
+
+    if (w->save.count > 0u && w->save.scores[0].score > 0 && !w->passed_best && w->score > w->save.scores[0].score) {
+        w->passed_best = true;
+        w->banner_t = 2.2f; w->banner_kind = 1;
+        snprintf(w->banner_text, sizeof w->banner_text, "NEW BEST!");
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.72f);
+        w->happy_t = fmaxf(w->happy_t, 0.85f);
+        spawn_ring(w, w->bx, w->by, 24.0f, 0.42f, 1.0f, 0.86f, 0.36f, 0.90f);
+        spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->by, 1.0f, 0.88f, 0.40f, 16, 360.0f, true, false);
+        spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->by, 1.0f, 0.50f, 0.42f, 10, 280.0f, true, false);
+        audio_play(au, SND_NEWBEST, 1.0f);
+#ifdef MUGFX_DIAGNOSTICS
+        MUGFX_DLOG("NEW BEST passed: %d", w->score);
+#endif
+    }
+
+    int32_t alt_m = (int32_t)(w->max_height / 10.0f);
+    if (alt_m >= 500 && w->zone_stage < 1) {
+        w->zone_stage = 1;
+        if (w->banner_t < 0.25f) { w->banner_t = 2.0f; w->banner_kind = 0; snprintf(w->banner_text, sizeof w->banner_text, "500M SUNSET SKY"); }
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.38f);
+    } else if (alt_m >= 1000 && w->zone_stage < 2) {
+        w->zone_stage = 2;
+        if (w->banner_t < 0.25f) { w->banner_t = 2.2f; w->banner_kind = 0; snprintf(w->banner_text, sizeof w->banner_text, "1000M AURORA COSMOS"); }
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.45f);
+        audio_play(au, SND_STREAK, 1.25f);
+    }
+
+    /* Theme changes (every band) + Ascension + 1000m milestone rewards:
+       the sky and tiles keep changing forever; every milestone pays out. */
+    {
+        int theme = theme_at_m((float)alt_m);
+        int asc = ascension_at_m((float)alt_m);
+        bool banner_busy = (w->banner_t >= 0.25f);
+        if (theme != w->season_stage) {
+            w->season_stage = theme;
+            if (!banner_busy && theme > 0) {
+                w->banner_t = 2.2f; w->banner_kind = 0;
+                snprintf(w->banner_text, sizeof w->banner_text, "%s SEASON", THEME_NAMES[theme]);
+                banner_busy = true;
+            }
+            w->bonus_score += 150;
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.5f);
+        }
+        if (asc > w->asc_stage) {
+            w->asc_stage = asc;
+            w->bonus_score += 250 * asc;
+            spawn_ring(w, w->bx, w->by, 30.0f, 0.5f, 1.0f, 0.84f, 0.30f, 0.9f);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->by, 1.0f, 0.84f, 0.30f, 18, 360.0f, false, false);
+            for (int k = 0; k < 8; k++) {
+                float gx = w->bx + (float)(k - 4) * 26.0f;
+                if (gx < 12.0f) gx += LOGICAL_W;
+                if (gx >= LOGICAL_W - 12.0f) gx -= LOGICAL_W;
+                pickup_push(cols_power(&w->coins_tbl), w, gx, w->by - 190.0f - fabsf((float)k - 3.5f) * -14.0f);
+            }
+            if (!banner_busy) {
+                w->banner_t = 2.4f; w->banner_kind = 1;
+                snprintf(w->banner_text, sizeof w->banner_text, "ASCENSION %d!", asc);
+                banner_busy = true;
+            }
+            audio_play(au, SND_NEWBEST, 1.0f);
+        }
+        int32_t mile = alt_m / 1000;
+        if (mile > w->mile_stage) {
+            w->mile_stage = mile;
+            w->bonus_score += 50;
+            for (int k = 0; k < 5; k++) {
+                float gx = w->bx + (float)(k - 2) * 30.0f;
+                if (gx < 12.0f) gx += LOGICAL_W;
+                if (gx >= LOGICAL_W - 12.0f) gx -= LOGICAL_W;
+                pickup_push(cols_power(&w->coins_tbl), w, gx, w->by - 170.0f);
+            }
+            if (!banner_busy && mile >= 2) {
+                w->banner_t = 1.6f; w->banner_kind = 0;
+                snprintf(w->banner_text, sizeof w->banner_text, "%dM!", (int)(mile * 1000));
+            }
+            audio_play(au, SND_STREAK, 1.15f);
+        }
+    }
+
+    (void)cosmetic_check_unlocks(w, native);
+
+    while (w->next_plat_y > w->camera_y - 240.0f) spawn_next_platform(w);
+
+    float cull_y = w->camera_y + w->logical_h + 110.0f;
+    for (int32_t i = (int32_t)w->solid.count - 1; i >= 0; i--) {
+        if (w->solid.y[i] > cull_y) {
+            uint32_t last = --w->solid.count;
+            if ((uint32_t)i != last) {
+                plat_swap_row(cols_solid(&w->solid), (uint32_t)i, last);
+                w->solid.variant[i] = w->solid.variant[last];
+                w->solid.base_y[i] = w->solid.base_y[last];
+                w->solid.phase[i]  = w->solid.phase[last];
+            }
+        }
+    }
+    for (int32_t i = (int32_t)w->moving.count - 1; i >= 0; i--) {
+        if (w->moving.y[i] > cull_y) {
+            uint32_t last = --w->moving.count;
+            if ((uint32_t)i != last) {
+                plat_swap_row(cols_moving(&w->moving), (uint32_t)i, last);
+                w->moving.dir[i]   = w->moving.dir[last];
+                w->moving.speed[i] = w->moving.speed[last];
+            }
+        }
+    }
+    for (int32_t i = (int32_t)w->spring.count - 1; i >= 0; i--) {
+        if (w->spring.y[i] > cull_y) {
+            uint32_t last = --w->spring.count;
+            if ((uint32_t)i != last) {
+                plat_swap_row(cols_spring(&w->spring), (uint32_t)i, last);
+                w->spring.anim[i] = w->spring.anim[last];
+                w->spring.variant[i] = w->spring.variant[last];
+            }
+        }
+    }
+    plat_cull_soa(cols_crumble(&w->crumble), cull_y);
+    for (int32_t i = (int32_t)w->elev.count - 1; i >= 0; i--) {
+        if (w->elev.base_y[i] > cull_y) {
+            uint32_t last = --w->elev.count;
+            if ((uint32_t)i != last) {
+                plat_swap_row(cols_elev(&w->elev), (uint32_t)i, last);
+                w->elev.base_y[i] = w->elev.base_y[last]; w->elev.phase[i] = w->elev.phase[last];
+                w->elev.amp[i] = w->elev.amp[last];       w->elev.speed[i] = w->elev.speed[last];
+            }
+        }
+    }
+    for (int32_t i = (int32_t)w->flip.count - 1; i >= 0; i--) {
+        if (w->flip.base_y[i] > cull_y) {
+            uint32_t last = --w->flip.count;
+            if ((uint32_t)i != last) {
+                plat_swap_row(cols_flip(&w->flip), (uint32_t)i, last);
+                w->flip.base_y[i] = w->flip.base_y[last]; w->flip.phase[i] = w->flip.phase[last];
+            }
+        }
+    }
+    pickup_cull_and_bob(cols_gems(&w->gems),       cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->chilis),  cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->shields), cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->hearts),  cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->magnets),  cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->coins_tbl), cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->bumps),    cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->chests),   cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->portals),  cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->moons),    cull_y, 0.0f);
+
+    if (w->shield_t > 0.0f && w->vy > 0.0f && w->by + BALL_R >= w->camera_y + w->logical_h - 6.0f) {
+        w->by = w->camera_y + w->logical_h - BALL_R - 8.0f;
+        w->vy = SPRING_VY * 0.96f;
+        w->squash_x = 1.48f; w->squash_y = 0.54f;
+        w->happy_t = 0.72f;
+        w->bloom_boost = fmaxf(w->bloom_boost, 0.55f);
+        add_shake(w, 6.0f);
+        spawn_ring(w, w->bx, w->by + BALL_R, 24.0f, 0.38f, 1.0f, 0.90f, 0.46f, 0.90f);
+        spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, w->bx, w->by + BALL_R, 1.0f, 0.94f, 0.76f, 12, 240.0f, true, true);
+        spawn_float(w, w->bx, w->by - 28.0f, "PROTECTED!", 1.0f, 0.92f, 0.48f, 1.18f);
+        w->run_rescues++;
+        audio_play(au, SND_SHIELD_SAVE, 1.0f);
+    }
+
+    if (w->by - BALL_R > w->camera_y + w->logical_h + 44.0f) {
+        bool god_save = false;
+#ifdef MUGFX_DIAGNOSTICS
+        god_save = w->dbg_god;
+#endif
+        if (w->lives > 1 || god_save) {
+            if (!god_save) { w->lives--; w->life_cd = 0; w->life_pop_t = 1.0f; }
+            w->life_invuln_t = 1.5f;
+            w->combo = 0;
+            w->by = w->camera_y + w->logical_h - BALL_R - 8.0f;
+            w->vy = SPRING_VY * 0.96f;
+            w->squash_x = 1.46f; w->squash_y = 0.54f;
+            w->happy_t = 0.45f;
+            w->flash = 0.14f;
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.55f);
+            add_shake(w, 7.5f);
+            float rpx = clampf(w->bx - 52.0f, 8.0f, LOGICAL_W - 112.0f);
+            add_solid(w, rpx, w->camera_y + w->logical_h - 46.0f, 104.0f);
+            w->safe_x = rpx + 52.0f;
+            spawn_ring(w, w->bx, w->by + BALL_R, 24.0f, 0.38f, 1.0f, 0.45f, 0.42f, 0.90f);
+            spawn_burst(KIN_COLS(&w->puffs,  CAP_PUFFS),  w, w->bx, w->by + BALL_R, 1.0f, 0.82f, 0.78f, 14, 260.0f, true, true);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->by + BALL_R, 1.0f, 0.65f, 0.50f, 12, 300.0f, true, false);
+            spawn_float(w, w->bx, w->by - 32.0f, god_save ? "GOD SAVE" : ((w->lives == 1) ? "LAST LIFE!" : "2 LIVES LEFT!"),
+                        1.0f, 0.65f, 0.55f, 1.20f);
+            audio_play(au, SND_LIFE_LOST, 1.0f);
+        } else {
+            w->lives = 0;
+            w->mode = MODE_GAMEOVER;
+            w->gameover_t = 0.0f; w->display_score = 0.0f;
+            add_shake(w, 13.0f);
+            w->flash = 0.22f;
+            w->bloom_boost = fmaxf(w->bloom_boost, 0.65f);
+            spawn_burst(KIN_COLS(&w->puffs,  CAP_PUFFS),  w, w->bx, w->camera_y + w->logical_h - 8.0f, 1.0f, 0.72f, 0.32f, 16, 380.0f, true, true);
+            spawn_burst(KIN_COLS(&w->sparks, CAP_SPARKS), w, w->bx, w->camera_y + w->logical_h - 8.0f, 1.0f, 0.88f, 0.45f, 14, 460.0f, true, false);
+            audio_play(au, SND_DIE, 1.0f);
+            save_record_score(native, &w->save, w->score, (int32_t)(w->max_height / 10.0f), &w->is_new_best);
+            cosmetic_commit_run(w, native);
+        }
+    }
+
+    w->squash_x += (1.0f - w->squash_x) * fminf(1.0f, dt * 12.0f);
+    w->squash_y += (1.0f - w->squash_y) * fminf(1.0f, dt * 12.0f);
+    float stretch = fminf(0.24f, fabsf(w->vy) / 5800.0f);
+    w->squash_y = fmaxf(w->squash_y, 1.0f + stretch);
+    w->squash_x = fminf(w->squash_x, 1.0f - stretch * 0.58f);
+
+    float target_sprout = clampf(-w->vx * 0.0014f, -0.52f, 0.52f);
+    float sp_acc = 180.0f * (target_sprout - w->sprout_ang) - 12.0f * w->sprout_ang_v;
+    w->sprout_ang_v += sp_acc * dt;
+    w->sprout_ang   += w->sprout_ang_v * dt;
+
+    step_fx(w, dt);
+}
+
+static void step_world(GameWorld *w, AudioSys *au, struct android_app *native, float frame_dt) {
+    float dt = fminf(frame_dt, 0.05f);
+    if (w->mode == MODE_PLAYING) {
+#ifdef MUGFX_DIAGNOSTICS
+        uint64_t t0 = mu_time_now();
+#endif
+        w->sim_accum += dt;
+        int steps = 0;
+        while (w->sim_accum >= SIM_DT && steps < MAX_SIM_STEPS && w->mode == MODE_PLAYING) {
+            step_sim_fixed(w, au, native, SIM_DT);
+            w->sim_accum -= SIM_DT;
+            steps++;
+        }
+        if (w->sim_accum > SIM_DT * 2.0f) w->sim_accum = 0.0f;
+#ifdef MUGFX_DIAGNOSTICS
+        uint64_t dt_ns = mu_time_now() - t0;
+        w->dbg_sim_us = (uint32_t)(dt_ns / 1000ull);
+#endif
+    } else {
+        w->time += dt;
+        step_fx(w, dt);
+        if (w->mode == MODE_START) {
+            float plat_y = -w->logical_h * 0.65f;
+            if (w->solid.count > 0u) w->solid.y[0] = plat_y;
+            float cycle   = fabsf(sinf(w->time * 2.8f));
+            float vel_cos = cosf(w->time * 2.8f);
+            w->by = plat_y - BALL_R - 2.0f - cycle * 56.0f;
+            w->prev_bx = w->bx; w->prev_by = w->by;
+            w->vy = -vel_cos * 320.0f;
+            w->squash_y = 1.0f + fabsf(vel_cos) * 0.14f - (cycle < 0.08f ? 0.18f : 0.0f);
+            w->squash_x = 2.0f - w->squash_y;
+            if (cycle < 0.07f && vel_cos < 0.0f && w->solid.count > 0u) {
+                w->solid.dip_v[0]     = fmaxf(w->solid.dip_v[0], 115.0f);
+                w->solid.hit_flash[0] = fmaxf(w->solid.hit_flash[0], 0.35f);
+            }
+            w->sprout_ang = sinf(w->time * 2.8f) * 0.14f;
+            w->camera_y = -w->logical_h; w->prev_camera_y = w->camera_y;
+            w->blink_t -= dt;
+            if (w->blink_t < -0.11f) w->blink_t = 2.4f + 2.6f * rng_f(w);
+        } else if (w->mode == MODE_GAMEOVER) {
+            w->gameover_t += dt;
+            float p    = clampf(w->gameover_t / 0.65f, 0.0f, 1.0f);
+            float ease = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
+            w->display_score = (float)w->score * ease;
+        }
+    }
+}
+
+/* ============================================================
+ * GEOMETRY EMISSION HELPERS
+ * ============================================================ */
+
+typedef struct DrawBatch {
+    SpriteVert * MU_RESTRICT verts;
+    uint32_t    count;
+    uint32_t    cap;
+} DrawBatch;
+
+MU_INLINE void push_quad(DrawBatch *b,
+                         float x0, float y0, float x1, float y1,
+                         float u0, float v0, float u1, float v1,
+                         float r, float g, float bl, float a,
+                         float fx0, float fx1, float fx2, float fx3,
+                         float ex0, float ex1, float ex2, float ex3) {
+    if (MU_UNLIKELY(b->count + 4u > b->cap)) return;
+    SpriteVert *v = b->verts + b->count;
+    v[0] = (SpriteVert){ .pos_uv = { x0, y0, u0, v0 }, .color = { r, g, bl, a }, .fx = { fx0, fx1, fx2, fx3 }, .extra = { ex0, ex1, ex2, ex3 } };
+    v[1] = (SpriteVert){ .pos_uv = { x1, y0, u1, v0 }, .color = { r, g, bl, a }, .fx = { fx0, fx1, fx2, fx3 }, .extra = { ex0, ex1, ex2, ex3 } };
+    v[2] = (SpriteVert){ .pos_uv = { x0, y1, u0, v1 }, .color = { r, g, bl, a }, .fx = { fx0, fx1, fx2, fx3 }, .extra = { ex0, ex1, ex2, ex3 } };
+    v[3] = (SpriteVert){ .pos_uv = { x1, y1, u1, v1 }, .color = { r, g, bl, a }, .fx = { fx0, fx1, fx2, fx3 }, .extra = { ex0, ex1, ex2, ex3 } };
+    b->count += 4u;
+}
+
+MU_INLINE void push_sprite(DrawBatch *b, const mu_sprite_rect *s,
+                           float x, float y, float w, float h,
+                           float r, float g, float bl, float a, float flash) {
+    if (MU_UNLIKELY(b->count + 4u > b->cap)) return;
+    float x0 = x - s->ax * w, y0 = y - s->ay * h;
+    float x1 = x0 + w,        y1 = y0 + h;
+    float u0 = s->u0, v0 = s->v0, u1 = s->u1, v1 = s->v1;
+    SpriteVert *v = b->verts + b->count;
+    v[0] = (SpriteVert){ .pos_uv = { x0, y0, u0, v0 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[1] = (SpriteVert){ .pos_uv = { x1, y0, u1, v0 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[2] = (SpriteVert){ .pos_uv = { x0, y1, u0, v1 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[3] = (SpriteVert){ .pos_uv = { x1, y1, u1, v1 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    b->count += 4u;
+}
+
+static void push_sprite_rot(DrawBatch *b, const mu_sprite_rect *s,
+                            float x, float y, float w, float h, float rot,
+                            float r, float g, float bl, float a, float flash) {
+    if (rot == 0.0f) { push_sprite(b, s, x, y, w, h, r, g, bl, a, flash); return; }
+    if (MU_UNLIKELY(b->count + 4u > b->cap)) return;
+    float cs = cosf(rot), sn = sinf(rot);
+    float lx0 = -s->ax * w, lx1 = lx0 + w;
+    float ly0 = -s->ay * h, ly1 = ly0 + h;
+    float u0 = s->u0, v0 = s->v0, u1 = s->u1, v1 = s->v1;
+    SpriteVert *v = b->verts + b->count;
+    v[0] = (SpriteVert){ .pos_uv = { x + cs * lx0 - sn * ly0, y + sn * lx0 + cs * ly0, u0, v0 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[1] = (SpriteVert){ .pos_uv = { x + cs * lx1 - sn * ly0, y + sn * lx1 + cs * ly0, u1, v0 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[2] = (SpriteVert){ .pos_uv = { x + cs * lx0 - sn * ly1, y + sn * lx0 + cs * ly1, u0, v1 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[3] = (SpriteVert){ .pos_uv = { x + cs * lx1 - sn * ly1, y + sn * lx1 + cs * ly1, u1, v1 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    b->count += 4u;
+}
+
+/* Sprite with a per-draw anchor (cosmetics need bottom/edge pivots, not atlas anchors). */
+static void push_sprite_a(DrawBatch *b, const mu_sprite_rect *s,
+                          float x, float y, float w, float h, float rot,
+                          float ax, float ay,
+                          float r, float g, float bl, float a, float flash) {
+    if (MU_UNLIKELY(b->count + 4u > b->cap)) return;
+    float cs = cosf(rot), sn = sinf(rot);
+    float lx0 = -ax * w, lx1 = lx0 + w;
+    float ly0 = -ay * h, ly1 = ly0 + h;
+    float u0 = s->u0, v0 = s->v0, u1 = s->u1, v1 = s->v1;
+    SpriteVert *v = b->verts + b->count;
+    v[0] = (SpriteVert){ .pos_uv = { x + cs * lx0 - sn * ly0, y + sn * lx0 + cs * ly0, u0, v0 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[1] = (SpriteVert){ .pos_uv = { x + cs * lx1 - sn * ly0, y + sn * lx1 + cs * ly0, u1, v0 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[2] = (SpriteVert){ .pos_uv = { x + cs * lx0 - sn * ly1, y + sn * lx0 + cs * ly1, u0, v1 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    v[3] = (SpriteVert){ .pos_uv = { x + cs * lx1 - sn * ly1, y + sn * lx1 + cs * ly1, u1, v1 }, .color = { r, g, bl, a }, .fx = { 0.0f, flash, 0.0f, 0.0f } };
+    b->count += 4u;
+}
+
+static void push_sdf_box(DrawBatch *b, Rect rect, float radius, float border_w,
+                         float r, float g, float bl, float a,
+                         float br, float bg, float bb) {
+    push_quad(b, rect.x, rect.y, rect.x + rect.w, rect.y + rect.h,
+              -1.0f, -1.0f, 1.0f, 1.0f,
+              r, g, bl, a,
+              1.0f, radius, border_w, rect.w * 0.5f,
+              rect.h * 0.5f, br, bg, bb);
+}
+
+static void push_text(DrawBatch *b, const Assets *as, const char *txt,
+                      float x, float y, float px_h, int align,
+                      float r, float g, float bl, float a, bool shadow) {
+    const mu_font *fn = &as->font;
+    float sc = px_h / fmaxf(fn->size, 1.0f);
+    float tw = 0.0f;
+    uint32_t ng = 0u;
+    for (const unsigned char *c = (const unsigned char *)txt; *c; c++) {
+        if (mu_font_has_glyph(fn, *c)) { tw += fn->glyphs[*c].adv * sc; ng++; }
+    }
+    if (MU_UNLIKELY(ng == 0u)) return;
+
+    uint32_t need = (shadow ? 8u : 4u) * ng;
+    if (MU_UNLIKELY(b->count + need > b->cap)) return;
+
+    float pen_x = x - (align == 0 ? tw * 0.5f : (align > 0 ? tw : 0.0f));
+    SpriteVert *dst_fg = b->verts + b->count + (shadow ? 4u * ng : 0u);
+    SpriteVert *dst_sh = b->verts + b->count;
+    float sh_dx = shadow ? fmaxf(1.5f, px_h * 0.06f) * 0.4f : 0.0f;
+    float sh_dy = shadow ? fmaxf(1.5f, px_h * 0.06f) : 0.0f;
+    float sh_a  = a * 0.52f;
+
+    for (const unsigned char *c = (const unsigned char *)txt; *c; c++) {
+        uint32_t code = *c;
+        if (!mu_font_has_glyph(fn, code)) continue;
+        const mu_glyph *gl = &fn->glyphs[code];
+        float x0 = pen_x + gl->ox * sc, y0 = y + gl->oy * sc;
+        float x1 = x0 + gl->w * sc,     y1 = y0 + gl->h * sc;
+        float u0 = gl->u0, v0 = gl->v0, u1 = gl->u1, v1 = gl->v1;
+
+        if (shadow) {
+            float sx0 = x0 + sh_dx, sy0 = y0 + sh_dy;
+            float sx1 = x1 + sh_dx, sy1 = y1 + sh_dy;
+            dst_sh[0] = (SpriteVert){ .pos_uv = { sx0, sy0, u0, v0 }, .color = { 0.07f, 0.05f, 0.12f, sh_a }, .fx = { 2.0f, 0, 0, 0 } };
+            dst_sh[1] = (SpriteVert){ .pos_uv = { sx1, sy0, u1, v0 }, .color = { 0.07f, 0.05f, 0.12f, sh_a }, .fx = { 2.0f, 0, 0, 0 } };
+            dst_sh[2] = (SpriteVert){ .pos_uv = { sx0, sy1, u0, v1 }, .color = { 0.07f, 0.05f, 0.12f, sh_a }, .fx = { 2.0f, 0, 0, 0 } };
+            dst_sh[3] = (SpriteVert){ .pos_uv = { sx1, sy1, u1, v1 }, .color = { 0.07f, 0.05f, 0.12f, sh_a }, .fx = { 2.0f, 0, 0, 0 } };
+            dst_sh += 4;
+        }
+        dst_fg[0] = (SpriteVert){ .pos_uv = { x0, y0, u0, v0 }, .color = { r, g, bl, a }, .fx = { 2.0f, 0, 0, 0 } };
+        dst_fg[1] = (SpriteVert){ .pos_uv = { x1, y0, u1, v0 }, .color = { r, g, bl, a }, .fx = { 2.0f, 0, 0, 0 } };
+        dst_fg[2] = (SpriteVert){ .pos_uv = { x0, y1, u0, v1 }, .color = { r, g, bl, a }, .fx = { 2.0f, 0, 0, 0 } };
+        dst_fg[3] = (SpriteVert){ .pos_uv = { x1, y1, u1, v1 }, .color = { r, g, bl, a }, .fx = { 2.0f, 0, 0, 0 } };
+        dst_fg += 4;
+        pen_x += gl->adv * sc;
+    }
+    b->count += need;
+}
+
+/* ============================================================
+ * SOFT-BODY HERO ORB & RIBBON TRAIL MESH
+ * ============================================================ */
+
+static void emit_orb(BlobVert * MU_RESTRICT bv, uint32_t *cnt, uint32_t cap,
+                     float cx, float cy, float rx, float ry, float tilt, float angry, int tint) {
+    const int segs = 30;
+    if (*cnt + (uint32_t)segs * 3u > cap) return;
+    float cs = cosf(tilt), sn = sinf(tilt);
+    /* MochiTint palettes: 0 cream, 1 rose, 2 mint, 3 lavender (shop skins). */
+    static const float TINT_TOP[4][3] = { {1.00f,0.99f,0.94f}, {1.00f,0.88f,0.90f}, {0.88f,1.00f,0.94f}, {0.92f,0.88f,1.00f} };
+    static const float TINT_BOT[4][3] = { {0.99f,0.80f,0.56f}, {0.98f,0.62f,0.68f}, {0.55f,0.92f,0.72f}, {0.68f,0.62f,0.96f} };
+    int ti = (tint >= 0 && tint < 4) ? tint : 0;
+    float am = angry * 0.55f;
+    float top[4], bot[4];
+    for (int c = 0; c < 3; c++) {
+        top[c] = TINT_TOP[ti][c] * (1.0f - am) + (c == 0 ? 1.0f : (c == 1 ? 0.45f : 0.28f)) * am;
+        bot[c] = TINT_BOT[ti][c] * (1.0f - am) + (c == 0 ? 0.99f : (c == 1 ? 0.46f : 0.28f)) * am;
+    }
+    top[3] = 1.0f; bot[3] = 1.0f;
+
+    for (int i = 0; i < segs; i++) {
+        float a0 = (float)i / (float)segs * 6.2831853f;
+        float a1 = (float)(i + 1) / (float)segs * 6.2831853f;
+        float gx0 = cosf(a0), gy0 = sinf(a0);
+        float gx1 = cosf(a1), gy1 = sinf(a1);
+        float m0  = 1.0f + 0.07f * fmaxf(0.0f, gy0) * (1.0f - fabsf(gy0) * 0.4f);
+        float m1  = 1.0f + 0.07f * fmaxf(0.0f, gy1) * (1.0f - fabsf(gy1) * 0.4f);
+        float lx0 = gx0 * rx * m0, ly0 = gy0 * ry;
+        float lx1 = gx1 * rx * m1, ly1 = gy1 * ry;
+
+        BlobVert *v = bv + *cnt;
+        v[0] = (BlobVert){ .pos_uv = { cx, cy, 0, 0 }, .g_mode = { 0, 0, 0.0f, 0.0f },
+                           .col_top = { top[0], top[1], top[2], top[3] }, .col_bot = { bot[0], bot[1], bot[2], bot[3] } };
+        v[1] = (BlobVert){ .pos_uv = { cx + cs * lx0 - sn * ly0, cy + sn * lx0 + cs * ly0, 0, 0 }, .g_mode = { gx0, gy0, 1.04f, 0.0f },
+                           .col_top = { top[0], top[1], top[2], top[3] }, .col_bot = { bot[0], bot[1], bot[2], bot[3] } };
+        v[2] = (BlobVert){ .pos_uv = { cx + cs * lx1 - sn * ly1, cy + sn * lx1 + cs * ly1, 0, 0 }, .g_mode = { gx1, gy1, 1.04f, 0.0f },
+                           .col_top = { top[0], top[1], top[2], top[3] }, .col_bot = { bot[0], bot[1], bot[2], bot[3] } };
+        *cnt += 3u;
+    }
+}
+
+static void emit_trail(BlobVert * MU_RESTRICT bv, uint32_t *cnt, uint32_t cap, const GameWorld *w, float cur_x, float cur_y) {
+    if (w->trail_n < 2u) return;
+    float boost  = clampf((-w->vy - 520.0f) / 600.0f, 0.0f, 1.0f);
+    float flow   = clampf((float)(w->combo - 2) / 8.0f, 0.0f, 1.0f);
+    float angry  = (w->angry_t > 0.0f) ? 1.0f : 0.0f;
+    float energy = fmaxf(boost, fmaxf(flow, angry));
+    float w_sc   = 1.0f + 0.30f * boost + 0.16f * flow + 0.22f * angry;
+    float r0 = 0.94f + 0.06f * energy, g0 = 0.40f + 0.42f * energy - 0.12f * angry, b0 = 0.34f + 0.10f * energy - 0.18f * angry;
+    float r1 = 0.98f + 0.02f * energy, g1 = 0.62f + 0.32f * energy - 0.10f * angry, b1 = 0.42f + 0.24f * energy - 0.18f * angry;
+
+    for (uint32_t i = 0; i + 1u < w->trail_n; i++) {
+        if (*cnt + 6u > cap) break;
+        float x0 = (i == 0u) ? cur_x : w->trail_x[i];
+        float y0 = (i == 0u) ? cur_y : w->trail_y[i];
+        float x1 = w->trail_x[i + 1u], y1 = w->trail_y[i + 1u];
+        float dx = x1 - x0, dy = y1 - y0;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 0.1f || len > 120.0f) continue;
+        float nx = -dy / len, ny = dx / len;
+
+        float t0 = (float)i / (float)(w->trail_n - 1u);
+        float t1 = (float)(i + 1u) / (float)(w->trail_n - 1u);
+        float w0 = BALL_R * 0.48f * w_sc * (1.0f - t0 * 0.85f);
+        float w1 = BALL_R * 0.48f * w_sc * (1.0f - t1 * 0.85f);
+        float a_base = 0.72f + 0.18f * energy;
+        float a0 = a_base * (1.0f - t0) * (1.0f - t0);
+        float a1 = a_base * (1.0f - t1) * (1.0f - t1);
+
+        BlobVert *v = bv + *cnt;
+        v[0] = (BlobVert){ .pos_uv = { x0 - nx * w0, y0 - ny * w0, 0, 0 }, .g_mode = { 0, 0, -1.0f, 1.0f }, .col_top = { r0, g0, b0, a0 } };
+        v[1] = (BlobVert){ .pos_uv = { x0 + nx * w0, y0 + ny * w0, 0, 0 }, .g_mode = { 0, 0,  1.0f, 1.0f }, .col_top = { r0, g0, b0, a0 } };
+        v[2] = (BlobVert){ .pos_uv = { x1 - nx * w1, y1 - ny * w1, 0, 0 }, .g_mode = { 0, 0, -1.0f, 1.0f }, .col_top = { r1, g1, b1, a1 } };
+        v[3] = v[2];
+        v[4] = v[1];
+        v[5] = (BlobVert){ .pos_uv = { x1 + nx * w1, y1 + ny * w1, 0, 0 }, .g_mode = { 0, 0,  1.0f, 1.0f }, .col_top = { r1, g1, b1, a1 } };
+        *cnt += 6u;
+    }
+}
+
+/* Draw one equipped cosmetic over/under the hero. slot selects A or B sprite. */
+static void draw_cosmetic(DrawBatch *b, const Assets *as, CosItem item, bool second,
+                          float cx, float cy, float rx, float ry, float tilt,
+                          float rot_extra, float dy_extra, float alpha) {
+    if (item <= COS_NONE || item >= COS_ITEM_COUNT) return;
+    const CosmeticDef *d = &COS_DEFS[item];
+    SpriteId sid = second ? d->spr_b : d->spr_a;
+    if (sid == SPR_COUNT) return;
+
+    float sx = clampf(rx / BALL_R, 0.70f, 1.35f);
+    float sy = clampf(ry / BALL_R, 0.70f, 1.35f);
+    float ox = second ? d->ox2 : d->ox;
+    float oy = second ? d->oy2 : d->oy;
+    float w  = second ? d->w2  : d->w;
+    float h  = second ? d->h2  : d->h;
+    float ax = second ? d->ax2 : d->ax;
+    float ay = second ? d->ay2 : d->ay;
+
+    float cs = cosf(tilt), sn = sinf(tilt);
+    float lx = ox * BALL_R * sx;
+    float ly = oy * BALL_R * sy + dy_extra;
+    float px = cx + cs * lx - sn * ly;
+    float py = cy + sn * lx + cs * ly;
+    push_sprite_a(b, spr_rect(as, sid), px, py, w * sx, h * sy,
+                  tilt + d->rot + rot_extra, ax, ay, 1.0f, 1.0f, 1.0f, alpha, 0.0f);
+}
+
+static float cosmetic_sway(const GameWorld *w) {
+    return clampf(-w->vx * 0.00055f, -0.28f, 0.28f);
+}
+
+static void draw_hero_cosmetics(DrawBatch *b, const Assets *as, const GameWorld *w,
+                                bool back_pass, float cx, float cy, float rx, float ry,
+                                float tilt, float alpha) {
+    float sway = cosmetic_sway(w);
+    if (back_pass) {
+        CosItem it = (CosItem)w->save.equipped[COS_SLOT_BACK];
+        if (it == COS_WINGS) {
+            float flutter = sinf(w->time * 9.0f) * 0.08f;
+            draw_cosmetic(b, as, it, false, cx, cy, rx, ry, tilt, sway + flutter, 0.0f, alpha);
+            draw_cosmetic(b, as, it, true,  cx, cy, rx, ry, tilt, sway - flutter, 0.0f, alpha);
+        } else if (it == COS_CAPE) {
+            draw_cosmetic(b, as, it, false, cx, cy, rx, ry, tilt,
+                          sway * 1.2f + sinf(w->time * 5.0f) * 0.05f, 0.0f, alpha);
+        } else {
+            draw_cosmetic(b, as, it, false, cx, cy, rx, ry, tilt, 0.0f, 0.0f, alpha);
+        }
+        return;
+    }
+
+    CosItem face = (CosItem)w->save.equipped[COS_SLOT_FACE];
+    draw_cosmetic(b, as, face, false, cx, cy, rx, ry, tilt, 0.0f, 0.0f, alpha);
+
+    CosItem head = (CosItem)w->save.equipped[COS_SLOT_HEAD];
+    float bob = (head == COS_HALO) ? -1.3f * sinf(w->time * 2.6f) : 0.0f;
+    float wobble = (head != COS_NONE) ? sinf(w->time * 3.1f) * 0.025f : 0.0f;
+    draw_cosmetic(b, as, head, false, cx, cy, rx, ry, tilt, wobble, bob, alpha);
+
+    CosItem neck = (CosItem)w->save.equipped[COS_SLOT_NECK];
+    draw_cosmetic(b, as, neck, false, cx, cy, rx, ry, tilt,
+                  sway * 0.5f + sinf(w->time * 6.0f) * 0.04f, 0.0f, alpha);
+}
+
+typedef struct { float top[3], mid[3], hor[3], cld[3], far[3], near[3], sh_alt, star, aurora; } SeasonPal;
+/* Per-theme palettes indexed by theme id (see theme_at_m). sh_alt feeds the
+   sky shader's params.y, driving hills/clouds/sun/star visibility per theme. */
+static const SeasonPal THEME_PALS[11] = {
+    /* 0 Meadow  */ { {0.227f,0.518f,0.788f}, {0.510f,0.808f,0.902f}, {0.988f,0.878f,0.706f}, {1.000f,0.988f,0.960f},
+                      {0.365f,0.592f,0.557f}, {0.204f,0.424f,0.412f}, 120.0f, 0.02f, 0.0f },
+    /* 1 Winter  */ { {0.420f,0.580f,0.780f}, {0.720f,0.840f,0.960f}, {0.950f,0.970f,1.000f}, {1.000f,1.000f,1.000f},
+                      {0.620f,0.720f,0.850f}, {0.780f,0.860f,0.960f}, 320.0f, 0.12f, 0.05f },
+    /* 2 Spring  */ { {0.550f,0.450f,0.750f}, {0.950f,0.700f,0.850f}, {1.000f,0.880f,0.800f}, {1.000f,0.950f,0.980f},
+                      {0.500f,0.650f,0.500f}, {0.350f,0.500f,0.400f}, 200.0f, 0.05f, 0.0f },
+    /* 3 Autumn  */ { {0.450f,0.300f,0.480f}, {0.850f,0.480f,0.380f}, {1.000f,0.720f,0.400f}, {1.000f,0.880f,0.720f},
+                      {0.550f,0.420f,0.320f}, {0.420f,0.320f,0.260f}, 750.0f, 0.50f, 0.25f },
+    /* 4 Monsoon */ { {0.160f,0.380f,0.450f}, {0.300f,0.580f,0.620f}, {0.650f,0.820f,0.750f}, {0.800f,0.920f,0.900f},
+                      {0.250f,0.450f,0.400f}, {0.180f,0.340f,0.320f}, 500.0f, 0.25f, 0.10f },
+    /* 5 Desert  */ { {0.850f,0.550f,0.300f}, {0.950f,0.720f,0.420f}, {1.000f,0.880f,0.600f}, {1.000f,0.950f,0.820f},
+                      {0.780f,0.580f,0.380f}, {0.620f,0.440f,0.300f}, 650.0f, 0.55f, 0.0f },
+    /* 6 Volcanic*/ { {0.160f,0.100f,0.160f}, {0.380f,0.160f,0.180f}, {0.950f,0.450f,0.180f}, {0.550f,0.380f,0.340f},
+                      {0.300f,0.200f,0.180f}, {0.200f,0.140f,0.140f}, 900.0f, 0.60f, 0.15f },
+    /* 7 Forest  */ { {0.180f,0.420f,0.300f}, {0.380f,0.660f,0.450f}, {0.780f,0.880f,0.620f}, {0.920f,0.980f,0.880f},
+                      {0.220f,0.480f,0.300f}, {0.140f,0.360f,0.240f}, 300.0f, 0.08f, 0.0f },
+    /* 8 Ruins   */ { {0.420f,0.440f,0.520f}, {0.620f,0.640f,0.660f}, {0.850f,0.820f,0.720f}, {0.950f,0.940f,0.900f},
+                      {0.480f,0.500f,0.480f}, {0.360f,0.380f,0.380f}, 450.0f, 0.20f, 0.05f },
+    /* 9 Crystal */ { {0.300f,0.200f,0.550f}, {0.550f,0.380f,0.780f}, {0.800f,0.660f,0.950f}, {0.920f,0.850f,1.000f},
+                      {0.400f,0.320f,0.550f}, {0.280f,0.220f,0.420f}, 1100.0f, 0.85f, 0.70f },
+    /* 10 Celestial*/ { {0.050f,0.060f,0.200f}, {0.120f,0.180f,0.380f}, {0.250f,0.350f,0.550f}, {0.450f,0.550f,0.800f},
+                        {0.365f,0.592f,0.557f}, {0.204f,0.424f,0.412f}, 1600.0f, 1.0f, 1.0f },
+};
+
+static void eval_sky_palette(float alt_m, FrameData *fd) {
+    if (alt_m >= 1000.0f) {
+        /* Theme ladder: 400m smooth blend at each boundary. */
+        int theme = theme_at_m(alt_m);
+        float band_start;
+        if (alt_m >= 22000.0f) {
+            band_start = 22000.0f + (float)((int)((alt_m - 22000.0f) / 2000.0f)) * 2000.0f;
+        } else if (alt_m >= 20000.0f) {
+            band_start = 20000.0f;
+        } else {
+            int t = 0;
+            while (t < 10 && alt_m >= THEME_BOUNDS[t]) t++;
+            band_start = (t == 0) ? 0.0f : THEME_BOUNDS[t - 1];
+        }
+        float local = alt_m - band_start;
+        float bt = clampf(local / 400.0f, 0.0f, 1.0f);
+        bt = bt * bt * (3.0f - 2.0f * bt);
+        int prev_theme = (alt_m >= 22000.0f)
+            ? (theme == 1 ? 10 : theme - 1)
+            : (theme == 0 ? 0 : theme - 1);
+        const SeasonPal *pp = &THEME_PALS[prev_theme];
+        const SeasonPal *cp = &THEME_PALS[theme];
+        if (theme == 1 && alt_m < 22000.0f) {
+            /* Blend in from the 500-1000m sunset stop, not meadow. */
+            static const SeasonPal sunset = { {0.220f,0.188f,0.435f}, {0.722f,0.353f,0.471f}, {0.969f,0.659f,0.420f}, {1.000f,0.860f,0.740f},
+                                              {0.365f,0.592f,0.557f}, {0.204f,0.424f,0.412f}, 1000.0f, 0.85f, 0.20f };
+            pp = &sunset;
+        }
+        const float *pa[6] = { pp->top, pp->mid, pp->hor, pp->cld, pp->far, pp->near };
+        const float *ca[6] = { cp->top, cp->mid, cp->hor, cp->cld, cp->far, cp->near };
+        float *dst[6] = { fd->sky_top, fd->sky_mid, fd->sky_hor, fd->cloud_col, fd->hill_far, fd->hill_near };
+        for (int k = 0; k < 6; k++) {
+            for (int c = 0; c < 3; c++) dst[k][c] = pa[k][c] + (ca[k][c] - pa[k][c]) * bt;
+            dst[k][3] = 1.0f;
+        }
+        fd->params[1] = pp->sh_alt + (cp->sh_alt - pp->sh_alt) * bt;
+        fd->params[2] = pp->star + (cp->star - pp->star) * bt;
+        fd->params[3] = pp->aurora + (cp->aurora - pp->aurora) * bt;
+        return;
+    }
+    static const float TOP[4][3] = { {0.227f, 0.518f, 0.788f}, {0.165f, 0.431f, 0.765f}, {0.220f, 0.188f, 0.435f}, {0.063f, 0.082f, 0.212f} };
+    static const float MID[4][3] = { {0.510f, 0.808f, 0.902f}, {0.435f, 0.737f, 0.922f}, {0.722f, 0.353f, 0.471f}, {0.114f, 0.259f, 0.369f} };
+    static const float HOR[4][3] = { {0.988f, 0.878f, 0.706f}, {0.961f, 0.839f, 0.788f}, {0.969f, 0.659f, 0.420f}, {0.200f, 0.451f, 0.486f} };
+    static const float CLD[4][3] = { {1.000f, 0.988f, 0.960f}, {1.000f, 0.996f, 0.988f}, {1.000f, 0.860f, 0.740f}, {0.431f, 0.659f, 0.761f} };
+
+    float s = alt_m / 460.0f;
+    int i0 = MU_CLAMP((int)floorf(s), 0, 2);
+    int i1 = i0 + 1;
+    float t = clampf(s - (float)i0, 0.0f, 1.0f);
+    t = t * t * (3.0f - 2.0f * t);
+
+    lerp_rgb(TOP[i0], TOP[i1], t, fd->sky_top);
+    lerp_rgb(MID[i0], MID[i1], t, fd->sky_mid);
+    lerp_rgb(HOR[i0], HOR[i1], t, fd->sky_hor);
+    lerp_rgb(CLD[i0], CLD[i1], t, fd->cloud_col);
+
+    fd->hill_far[0]  = 0.365f; fd->hill_far[1]  = 0.592f; fd->hill_far[2]  = 0.557f; fd->hill_far[3]  = 1.0f;
+    fd->hill_near[0] = 0.204f; fd->hill_near[1] = 0.424f; fd->hill_near[2] = 0.412f; fd->hill_near[3] = 1.0f;
+
+    fd->params[1] = alt_m;
+    fd->params[2] = clampf((alt_m - 600.0f) / 450.0f, 0.0f, 1.0f);
+    fd->params[3] = clampf((alt_m - 1100.0f) / 350.0f, 0.0f, 1.0f);
+}
+
+/* ============================================================
+ * UI LAYOUT & INPUT
+ * ============================================================ */
+
+typedef struct UiLayout {
+    float sw, sh, uis, safe_top;
+    Rect  btn_pause;
+    Rect  btn_sound;
+    Rect  btn_wrap_top;
+    Rect  btn_play;
+    Rect  btn_resume;
+    Rect  btn_restart;
+    Rect  btn_sound_modal;
+    Rect  btn_wrap_modal;
+    Rect  btn_menu;
+    Rect  btn_replay;
+    Rect  btn_menu_go;
+    Rect  btn_help;
+    Rect  tut_card;
+    Rect  btn_tut;
+    Rect  btn_shop;
+    Rect  shop_card;
+    Rect  shop_close;
+    Rect  shop_tint[4];
+    Rect  shop_buy[3];
+    Rect  cos_btn[COS_SLOT_COUNT];
+#ifdef MUGFX_DIAGNOSTICS
+    Rect  btn_dbg;
+    Rect  dbg_cmds[6];
+#endif
+} UiLayout;
+
+static UiLayout compute_ui_layout(uint32_t sw_u, uint32_t sh_u) {
+    float sw = (float)sw_u;
+    float sh = (float)sh_u;
+    float uis = clampf(sw / 400.0f, 0.8f, 3.6f);
+    float safe_top = fmaxf(42.0f * uis, sh * 0.045f);
+
+    UiLayout ui = { .sw = sw, .sh = sh, .uis = uis, .safe_top = safe_top };
+    float bsz = 44.0f * uis;
+    ui.btn_pause    = (Rect){ sw - 16.0f * uis - bsz, safe_top, bsz, bsz };
+    ui.btn_sound    = (Rect){ ui.btn_pause.x - 10.0f * uis - bsz, safe_top, bsz, bsz };
+    float wrap_w    = 98.0f * uis;
+    ui.btn_wrap_top = (Rect){ ui.btn_sound.x - 10.0f * uis - wrap_w, safe_top, wrap_w, bsz };
+
+    float play_w = 230.0f * uis;
+    ui.btn_play = (Rect){ (sw - play_w) * 0.5f, sh * 0.415f, play_w, 62.0f * uis };
+
+    float mw = 240.0f * uis, mh = 54.0f * uis, my = sh * 0.365f;
+    ui.btn_resume      = (Rect){ (sw - mw) * 0.5f, my, mw, mh };
+    ui.btn_restart     = (Rect){ (sw - mw) * 0.5f, my + 66.0f * uis, mw, mh };
+    ui.btn_sound_modal = (Rect){ (sw - mw) * 0.5f, my + 132.0f * uis, mw, mh };
+    ui.btn_wrap_modal  = (Rect){ (sw - mw) * 0.5f, my + 198.0f * uis, mw, mh };
+    ui.btn_menu        = (Rect){ (sw - mw) * 0.5f, my + 264.0f * uis, mw, mh };
+    {
+        float go_bw = 148.0f * uis, go_gap = 12.0f * uis;
+        float go_x0 = (sw - (2.0f * go_bw + go_gap)) * 0.5f;
+        ui.btn_replay   = (Rect){ go_x0, sh * 0.44f, go_bw, 60.0f * uis };
+        ui.btn_menu_go  = (Rect){ go_x0 + go_bw + go_gap, sh * 0.44f, go_bw, 60.0f * uis };
+    }
+
+    ui.btn_help = (Rect){ 16.0f * uis, safe_top, bsz, bsz };
+    float tut_w = 320.0f * uis, tut_h = 368.0f * uis;
+    ui.tut_card = (Rect){ (sw - tut_w) * 0.5f, sh * 0.5f - tut_h * 0.5f, tut_w, tut_h };
+    float tut_bw = 210.0f * uis;
+    ui.btn_tut = (Rect){ (sw - tut_bw) * 0.5f, ui.tut_card.y + tut_h - 62.0f * uis, tut_bw, 48.0f * uis };
+
+    ui.btn_shop = (Rect){ ui.btn_help.x + ui.btn_help.w + 10.0f * uis, safe_top, 76.0f * uis, bsz };
+    float shop_w = 320.0f * uis, shop_h = 392.0f * uis;
+    ui.shop_card = (Rect){ (sw - shop_w) * 0.5f, sh * 0.5f - shop_h * 0.5f, shop_w, shop_h };
+    ui.shop_close = (Rect){ (sw - tut_bw) * 0.5f, ui.shop_card.y + shop_h - 62.0f * uis, tut_bw, 48.0f * uis };
+    float stw = 68.0f * uis, stgap = 6.0f * uis;
+    float stx0 = (sw - (4.0f * stw + 3.0f * stgap)) * 0.5f;
+    for (int t = 0; t < 4; t++) {
+        ui.shop_tint[t] = (Rect){ stx0 + (float)t * (stw + stgap), ui.shop_card.y + 78.0f * uis, stw, 46.0f * uis };
+    }
+    for (int b = 0; b < 3; b++) {
+        ui.shop_buy[b] = (Rect){ ui.shop_card.x + 18.0f * uis, ui.shop_card.y + (140.0f + 56.0f * (float)b) * uis,
+                                 shop_w - 36.0f * uis, 46.0f * uis };
+    }
+
+    float cw = 88.0f * uis, cgap = 6.0f * uis;
+    float ctotal = 4.0f * cw + 3.0f * cgap;
+    float cx0 = (sw - ctotal) * 0.5f, cy  = sh * 0.365f;
+    for (int s = 0; s < COS_SLOT_COUNT; s++) {
+        ui.cos_btn[s] = (Rect){ cx0 + (float)s * (cw + cgap), cy, cw, 32.0f * uis };
+    }
+
+#ifdef MUGFX_DIAGNOSTICS
+    ui.btn_dbg = (Rect){ 14.0f * uis, safe_top + 62.0f * uis, 50.0f * uis, 24.0f * uis };
+    float dw = 68.0f * uis, dh = 24.0f * uis, dgap = 5.0f * uis;
+    float base_y = ui.btn_dbg.y + 44.0f * uis;
+    for (int k = 0; k < 6; k++) {
+        int col = k & 1, row = k >> 1;
+        ui.dbg_cmds[k] = (Rect){ 14.0f * uis + (float)col * (dw + dgap), base_y + (float)row * (dh + dgap), dw, dh };
+    }
+#endif
+    return ui;
+}
+
+static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLayout *ui) {
+    if (app->input.back_pressed) {
+        w->pressed_btn = 0;
+        if (w->mode == MODE_START && w->tut_open) { w->tut_open = false; audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_START && w->shop_open) { w->shop_open = false; audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_PLAYING) { w->mode = MODE_PAUSED; audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_PAUSED)  { w->mode = MODE_PLAYING; audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_GAMEOVER){ world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
+    }
+
+    for (uint32_t i = 0; i < APP_MAX_TOUCHES; i++) {
+        TouchPoint *tp = &app->input.touches[i];
+        if (!tp->pressed && !tp->down && !tp->released) continue;
+
+        if (tp->pressed) {
+            if (w->mode == MODE_PLAYING) {
+                if (pt_in_rect(tp->x, tp->y, ui->btn_pause)) { w->pressed_btn = 2; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_sound)) { w->pressed_btn = 3; continue; }
+#ifdef MUGFX_DIAGNOSTICS
+                if (pt_in_rect(tp->x, tp->y, ui->btn_dbg))   { w->pressed_btn = 9; continue; }
+                if (w->dbg_open) {
+                    int hit_cmd = -1;
+                    for (int k = 0; k < 6; k++) { if (pt_in_rect(tp->x, tp->y, ui->dbg_cmds[k])) hit_cmd = k; }
+                    if (hit_cmd >= 0) { w->pressed_btn = 10 + hit_cmd; continue; }
+                }
+#endif
+                w->steer_id = tp->id;
+                w->has_touch = true;
+                w->touch_x = tp->x / w->scale;
+            } else if (w->mode == MODE_START) {
+                if (w->tut_open) {
+                    if (pt_in_rect(tp->x, tp->y, ui->btn_tut)) { w->pressed_btn = 24; continue; }
+                    continue;
+                }
+                if (w->shop_open) {
+                    if (pt_in_rect(tp->x, tp->y, ui->shop_close)) { w->pressed_btn = 27; continue; }
+                    bool hit_shop = false;
+                    for (int t = 0; t < 4; t++) {
+                        if (pt_in_rect(tp->x, tp->y, ui->shop_tint[t])) { w->pressed_btn = 30 + t; hit_shop = true; break; }
+                    }
+                    if (!hit_shop) {
+                        for (int b = 0; b < 3; b++) {
+                            if (pt_in_rect(tp->x, tp->y, ui->shop_buy[b])) { w->pressed_btn = 40 + b; hit_shop = true; break; }
+                        }
+                    }
+                    continue;
+                }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_help))     { w->pressed_btn = 25; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_shop))     { w->pressed_btn = 26; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_sound))    { w->pressed_btn = 3; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_wrap_top)) { w->pressed_btn = 8; continue; }
+                int cos_hit = -1;
+                for (int s = 0; s < COS_SLOT_COUNT; s++) {
+                    if (pt_in_rect(tp->x, tp->y, ui->cos_btn[s])) { cos_hit = s; break; }
+                }
+                if (cos_hit >= 0) { w->pressed_btn = 20 + cos_hit; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_play))     { w->pressed_btn = 1; continue; }
+            } else if (w->mode == MODE_PAUSED) {
+                if (pt_in_rect(tp->x, tp->y, ui->btn_pause) || pt_in_rect(tp->x, tp->y, ui->btn_resume)) { w->pressed_btn = 4; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_restart))     { w->pressed_btn = 5; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_sound_modal) || pt_in_rect(tp->x, tp->y, ui->btn_sound)) { w->pressed_btn = 6; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_wrap_modal))  { w->pressed_btn = 8; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_menu))        { w->pressed_btn = 28; continue; }
+            } else if (w->mode == MODE_GAMEOVER) {
+                if (w->gameover_t > 0.25f && pt_in_rect(tp->x, tp->y, ui->btn_replay))   { w->pressed_btn = 7; continue; }
+                if (w->gameover_t > 0.25f && pt_in_rect(tp->x, tp->y, ui->btn_menu_go))  { w->pressed_btn = 28; continue; }
+            }
+        }
+
+        if (tp->released) {
+            int32_t pb = w->pressed_btn;
+            w->pressed_btn = 0;
+            if (pb == 1 && w->mode == MODE_START && pt_in_rect(tp->x, tp->y, ui->btn_play)) {
+                audio_play(au, SND_CLICK, 1.0f); world_reset(w, true); continue;
+            } else if (pb == 25 && w->mode == MODE_START && !w->tut_open && pt_in_rect(tp->x, tp->y, ui->btn_help)) {
+                w->tut_open = true; audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb == 26 && w->mode == MODE_START && !w->tut_open && !w->shop_open && pt_in_rect(tp->x, tp->y, ui->btn_shop)) {
+                w->shop_open = true; audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb == 27 && w->mode == MODE_START && w->shop_open && pt_in_rect(tp->x, tp->y, ui->shop_close)) {
+                w->shop_open = false; audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb >= 30 && pb < 34 && w->mode == MODE_START && w->shop_open && pt_in_rect(tp->x, tp->y, ui->shop_tint[pb - 30])) {
+                int32_t ti = pb - 30;
+                if (!(w->save.tint_owned & (1u << ti))) {
+                    if (w->save.coins >= SHOP_TINT_PRICE) {
+                        w->save.coins -= SHOP_TINT_PRICE;
+                        w->save.tint_owned |= (uint8_t)(1u << ti);
+                        audio_play(au, SND_GEM, 1.5f);
+                    } else { audio_play(au, SND_BONK, 1.0f); continue; }
+                } else {
+                    audio_play(au, SND_CLICK, 1.0f);
+                }
+                w->save.mochi_tint = (uint8_t)ti;
+                save_write(app->native, &w->save);
+                continue;
+            } else if (pb >= 40 && pb < 43 && w->mode == MODE_START && w->shop_open && pt_in_rect(tp->x, tp->y, ui->shop_buy[pb - 40])) {
+                int32_t it = shop_featured_item(&w->save, pb - 40);
+                if (it > 0) {
+                    uint32_t price = SHOP_COS_PRICE(it);
+                    if (w->save.coins >= price) {
+                        w->save.coins -= price;
+                        w->save.unlocked |= 1u << (it - 1);
+                        save_write(app->native, &w->save);
+                        audio_play(au, SND_GEM, 1.6f);
+                    } else {
+                        audio_play(au, SND_BONK, 1.0f);
+                    }
+                }
+                continue;
+            } else if (pb == 24 && w->mode == MODE_START && w->tut_open && pt_in_rect(tp->x, tp->y, ui->btn_tut)) {
+                bool first_run = !save_tutorial_done(&w->save);
+                w->tut_open = false;
+                audio_play(au, SND_CLICK, 1.0f);
+                if (first_run) {
+                    w->save.flags |= SAVE_FLAG_TUTORIAL_DONE;
+                    save_write(app->native, &w->save);
+                    world_reset(w, true);
+                }
+                continue;
+            } else if (pb == 2 && w->mode == MODE_PLAYING && pt_in_rect(tp->x, tp->y, ui->btn_pause)) {
+                w->mode = MODE_PAUSED; w->steer_id = -1; w->has_touch = false;
+                audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if ((pb == 3 || pb == 6) &&
+                       (pt_in_rect(tp->x, tp->y, ui->btn_sound) || (w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_sound_modal)))) {
+                w->save.flags ^= SAVE_FLAG_MUTED;
+                atomic_store_explicit(&au->muted, save_muted(&w->save), memory_order_relaxed);
+                save_write(app->native, &w->save); audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb == 8 &&
+                       ((w->mode == MODE_START && pt_in_rect(tp->x, tp->y, ui->btn_wrap_top)) ||
+                        (w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_wrap_modal)))) {
+                w->save.flags ^= SAVE_FLAG_NO_WRAP;
+                save_write(app->native, &w->save); audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb == 4 && w->mode == MODE_PAUSED && (pt_in_rect(tp->x, tp->y, ui->btn_resume) || pt_in_rect(tp->x, tp->y, ui->btn_pause))) {
+                w->mode = MODE_PLAYING; audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb == 5 && w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_restart)) {
+                audio_play(au, SND_CLICK, 1.0f); world_reset(w, true); continue;
+            } else if (pb == 28 && w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_menu)) {
+                /* Quit mid-run: commit the run like a game-over, then to menu. */
+                save_record_score(app->native, &w->save, w->score, (int32_t)(w->max_height / 10.0f), &w->is_new_best);
+                cosmetic_commit_run(w, app->native);
+                audio_play(au, SND_CLICK, 1.0f); world_reset(w, false); continue;
+            } else if (pb == 28 && w->mode == MODE_GAMEOVER && w->gameover_t > 0.25f && pt_in_rect(tp->x, tp->y, ui->btn_menu_go)) {
+                /* Run already committed at game-over: just return to menu. */
+                audio_play(au, SND_CLICK, 1.0f); world_reset(w, false); continue;
+            } else if (pb == 7 && w->mode == MODE_GAMEOVER && pt_in_rect(tp->x, tp->y, ui->btn_replay)) {
+                audio_play(au, SND_CLICK, 1.0f); world_reset(w, true); continue;
+            } else if (pb >= 20 && pb < 20 + COS_SLOT_COUNT && w->mode == MODE_START &&
+                       pt_in_rect(tp->x, tp->y, ui->cos_btn[pb - 20])) {
+                cosmetic_cycle(w, (CosSlot)(pb - 20), app->native);
+                audio_play(au, SND_CLICK, 1.0f); continue;
+            }
+#ifdef MUGFX_DIAGNOSTICS
+            else if (pb == 9 && w->mode == MODE_PLAYING && pt_in_rect(tp->x, tp->y, ui->btn_dbg)) {
+                w->dbg_open = !w->dbg_open; audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb >= 10 && pb < 16 && w->mode == MODE_PLAYING && w->dbg_open && pt_in_rect(tp->x, tp->y, ui->dbg_cmds[pb - 10])) {
+                int cmd = pb - 10;
+                audio_play(au, SND_CLICK, 1.0f);
+                if (cmd == 0) {
+                    w->angry_t = 4.0f; w->vy = -1080.0f; audio_play(au, SND_ANGRY, 1.0f);
+                } else if (cmd == 1) {
+                    w->shield_t = 9.0f; audio_play(au, SND_SHIELD, 1.0f);
+                } else if (cmd == 2 && w->lives > 1) {
+                    w->lives--; w->life_pop_t = 1.0f; audio_play(au, SND_LIFE_LOST, 1.0f);
+                } else if (cmd == 3) {
+                    pickup_push(cols_power(&w->hearts), w, w->bx, w->by - 58.0f);
+                } else if (cmd == 4) {
+                    w->by -= 2500.0f; w->prev_by = w->by; w->vy = BOUNCE_VY;
+                    w->max_height = fmaxf(w->max_height, -w->by);
+                    w->camera_y = w->by - w->logical_h * 0.44f; w->prev_camera_y = w->camera_y;
+                    w->next_plat_y = w->by - 70.0f; w->safe_x = w->bx;
+                    add_solid(w, clampf(w->bx - 50.0f, 8.0f, LOGICAL_W - 108.0f), w->by + BALL_R + 20.0f, 100.0f);
+                    while (w->next_plat_y > w->camera_y - 260.0f) spawn_next_platform(w);
+                } else if (cmd == 5) {
+                    w->dbg_god = !w->dbg_god;
+                }
+                continue;
+            }
+#endif
+        }
+
+        if (w->mode == MODE_PLAYING && tp->id == w->steer_id) {
+            if (tp->released || !tp->down) { w->has_touch = false; w->steer_id = -1; }
+            else { w->has_touch = true; w->touch_x = tp->x / w->scale; }
+        }
+    }
+}
+
+/* ============================================================
+ * SOA BATCH RENDERER HELPERS
+ * ============================================================ */
+
+static void draw_plat_shadows_soa(DrawBatch *b, const mu_sprite_rect *sp_glow,
+                                  const float * MU_RESTRICT px, const float * MU_RESTRICT py,
+                                  const float * MU_RESTRICT pw, const float * MU_RESTRICT dip,
+                                  const float * MU_RESTRICT tilt, uint32_t count,
+                                  float rbx, float rby, bool wrap_on) {
+    for (uint32_t i = 0; i < count; i++) {
+        float y = py[i] + dip[i];
+        float dist = y - (rby + BALL_R);
+        if (dist < -8.0f || dist > 150.0f) continue;
+
+        float cx_p  = px[i] + pw[i] * 0.5f;
+        float rel_x = rbx - cx_p;
+        if (wrap_on) {
+            if (rel_x >  LOGICAL_W * 0.5f) rel_x -= LOGICAL_W;
+            if (rel_x < -LOGICAL_W * 0.5f) rel_x += LOGICAL_W;
+        }
+        float edge_fade = clampf(1.0f - (fabsf(rel_x) - (pw[i] * 0.5f - 8.0f)) / (BALL_R * 0.85f), 0.0f, 1.0f);
+        if (edge_fade <= 0.02f) continue;
+
+        float h_t = clampf(dist / 150.0f, 0.0f, 1.0f);
+        float rt  = tilt[i];
+        float sx = (rt == 0.0f) ? (cx_p + rel_x) : (cx_p + cosf(rt) * rel_x);
+        float sy = (rt == 0.0f) ? (y + 2.0f)     : (y + sinf(rt) * rel_x + 2.0f);
+        push_sprite_rot(b, sp_glow, sx, sy,
+                        (32.0f - 16.0f * h_t) * edge_fade, (9.0f - 4.0f * h_t) * edge_fade,
+                        rt, 0.05f, 0.09f, 0.14f, 0.42f * (1.0f - h_t * 0.82f) * edge_fade, 0.0f);
+    }
+}
+
+static void draw_plat_sprites_soa(DrawBatch *b, const mu_sprite_rect *sp, const PlatCols *c, float ph, uint32_t limit) {
+    uint32_t n = MU_MIN(*c->count, limit);
+    for (uint32_t i = 0; i < n; i++) {
+        float py   = c->y[i] + c->dip[i];
+        float flex = clampf(c->dip[i] * 0.0065f, -0.05f, 0.09f);
+        push_sprite_rot(b, sp, c->x[i] + c->w[i] * 0.5f, py,
+                        (c->w[i] + 14.0f) * (1.0f + flex), ph * (1.0f - flex * 0.7f),
+                        c->tilt[i], 1, 1, 1, 1.0f, c->hit_flash[i] * 0.55f);
+    }
+}
+
+static void draw_pickups_soa(DrawBatch *b, const mu_sprite_rect *sp, const PickupCols *c, float base_sz, float t) {
+    uint32_t n = *c->count;
+    for (uint32_t i = 0; i < n; i++) {
+        float gy    = c->y[i] + sinf(c->bob[i]) * 4.0f;
+        float rot   = sinf(t * 2.2f + c->bob[i]) * 0.18f;
+        float pulse = 1.0f + 0.06f * sinf(t * 4.5f + c->bob[i]);
+        push_sprite_rot(b, sp, c->x[i], gy, base_sz * pulse, base_sz * pulse, rot, 1, 1, 1, 1, 0.0f);
+    }
+}
+
+static void draw_pickup_glows_soa(DrawBatch *b, const mu_sprite_rect *sp_glow, const PickupCols *c,
+                                  float sz, float r, float g, float bl, float mul, float t) {
+    uint32_t n = *c->count;
+    for (uint32_t i = 0; i < n; i++) {
+        float gy = c->y[i] + sinf(c->bob[i]) * 4.0f;
+        float ga = (0.24f + 0.10f * sinf(t * 3.8f + c->bob[i])) * mul;
+        push_sprite(b, sp_glow, c->x[i], gy, sz, sz, r, g, bl, ga, 0.0f);
+    }
+}
+
+MU_INLINE void display_extent(Gpu *g, GpuInfo info, uint32_t *out_w, uint32_t *out_h, SurfaceTransform *out_tf) {
+    SurfaceTransform tf = frame_transform(g);
+    bool swap_axes = (tf == TRANSFORM_ROTATE_90 || tf == TRANSFORM_ROTATE_270);
+    *out_w = swap_axes ? info.height : info.width;
+    *out_h = swap_axes ? info.width  : info.height;
+    if (out_tf) *out_tf = tf;
+}
+
+static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayout *ui) {
+    Gpu *g = app->gpu;
+    GpuInfo info = gpu_info(g);
+    ensure_swap_pipes(g, res, frame_format(g));
+    uint32_t disp_w = 0u, disp_h = 0u;
+    SurfaceTransform tf = TRANSFORM_IDENTITY;
+    display_extent(g, info, &disp_w, &disp_h, &tf);
+
+    float alpha = (w->mode == MODE_PLAYING) ? clampf(w->sim_accum * SIM_HZ, 0.0f, 1.0f) : 1.0f;
+    float rbx = (fabsf(w->bx - w->prev_bx) < LOGICAL_W * 0.5f) ? lerpf(w->prev_bx, w->bx, alpha) : w->bx;
+    float rby = lerpf(w->prev_by, w->by, alpha);
+    float rcam_y = lerpf(w->prev_camera_y, w->camera_y, alpha);
+
+    uint32_t slot = app->frames % 3u;
+    uint8_t *base = res->frame_ptrs[slot];
+    size_t   ubo_sz = 256u;
+    size_t   sp_off = ubo_sz;
+    size_t   bl_off = sp_off + MAX_SPRITE_VERTS * sizeof(SpriteVert);
+
+    FrameData *fd = (FrameData *)base;
+    memset(fd, 0, sizeof *fd);
+    eval_sky_palette(fmaxf(0.0f, -rcam_y / 10.0f), fd);
+    fd->params[0] = w->time;
+    fd->view[0]   = LOGICAL_W;
+    fd->view[1]   = w->logical_h;
+    fd->view[2]   = rcam_y;
+    fd->view[3]   = w->shake_y;
+    fd->screen[0] = (float)disp_w;
+    fd->screen[1] = (float)disp_h;
+    fd->screen[2] = w->scale;
+    fd->screen[3] = w->flash;
+
+    SpriteVert *sv = (SpriteVert *)(base + sp_off);
+    BlobVert   *bv = (BlobVert   *)(base + bl_off);
+    DrawBatch   batch_world     = { .verts = sv, .cap = MAX_SPRITE_VERTS };
+    uint32_t    world_pre_start = 0;
+
+    const Assets *as = &res->assets;
+    const mu_sprite_rect *sp_solid_a = spr_rect(as, SPR_SOLID_A);
+    const mu_sprite_rect *sp_solid_b = spr_rect(as, SPR_SOLID_B);
+    const mu_sprite_rect *sp_moving  = spr_rect(as, SPR_MOVING);
+    const mu_sprite_rect *sp_crumble = spr_rect(as, SPR_CRUMBLE);
+    const mu_sprite_rect *sp_spring  = spr_rect(as, SPR_SPRING);
+    const mu_sprite_rect *sp_coil    = spr_rect(as, SPR_COIL);
+    const mu_sprite_rect *sp_scap    = spr_rect(as, SPR_SCAP);
+    const mu_sprite_rect *sp_sprout  = spr_rect(as, SPR_SPROUT);
+    const mu_sprite_rect *sp_gem     = spr_rect(as, SPR_GEM);
+    const mu_sprite_rect *sp_chili   = spr_rect(as, SPR_CHILI);
+    const mu_sprite_rect *sp_pshield = spr_rect(as, SPR_PSHIELD);
+    const mu_sprite_rect *sp_bubble  = spr_rect(as, SPR_BUBBLE);
+    const mu_sprite_rect *sp_heart   = spr_rect(as, SPR_HEART);
+    const mu_sprite_rect *sp_heart0  = spr_rect(as, SPR_HEART0);
+    const mu_sprite_rect *sp_glow    = spr_rect(as, SPR_GLOW);
+    const mu_sprite_rect *sp_puff    = spr_rect(as, SPR_PUFF);
+    const mu_sprite_rect *sp_spark   = spr_rect(as, SPR_SPARK);
+    const mu_sprite_rect *sp_ring    = spr_rect(as, SPR_RING);
+    const mu_sprite_rect *sp_shards[2] = { spr_rect(as, SPR_SHARD_A), spr_rect(as, SPR_SHARD_B) };
+    const mu_sprite_rect *sp_snow    = spr_rect(as, SPR_PLAT_SNOW);
+    const mu_sprite_rect *sp_frost   = spr_rect(as, SPR_PLAT_FROST);
+    const mu_sprite_rect *sp_phase   = spr_rect(as, SPR_PLAT_PHASE);
+    const mu_sprite_rect *sp_phase_g = spr_rect(as, SPR_PLAT_PHASE_GHOST);
+    const mu_sprite_rect *sp_elev    = spr_rect(as, SPR_PLAT_ELEV);
+    const mu_sprite_rect *sp_bell    = spr_rect(as, SPR_PLAT_BELL);
+    const mu_sprite_rect *sp_crystal = spr_rect(as, SPR_PLAT_CRYSTAL);
+    const mu_sprite_rect *sp_lava    = spr_rect(as, SPR_PLAT_LAVA);
+    const mu_sprite_rect *sp_chev    = spr_rect(as, SPR_PLAT_CHEVRON);
+    const mu_sprite_rect *sp_bumper  = spr_rect(as, SPR_STAR_BUMPER);
+    const mu_sprite_rect *sp_magnet  = spr_rect(as, SPR_MAGNET);
+    const mu_sprite_rect *sp_coin    = spr_rect(as, SPR_COIN);
+    const mu_sprite_rect *sp_hazard  = spr_rect(as, SPR_HAZARD_SHARD);
+    const mu_sprite_rect *sp_spring_t = spr_rect(as, SPR_PLAT_SPRING);
+    const mu_sprite_rect *sp_autumn_t = spr_rect(as, SPR_PLAT_AUTUMN);
+    const mu_sprite_rect *sp_monsoon_t = spr_rect(as, SPR_PLAT_MONSOON);
+    const mu_sprite_rect *sp_desert_t = spr_rect(as, SPR_PLAT_DESERT);
+    const mu_sprite_rect *sp_volcanic_t = spr_rect(as, SPR_PLAT_VOLCANIC);
+    const mu_sprite_rect *sp_forest_t = spr_rect(as, SPR_PLAT_FOREST);
+    const mu_sprite_rect *sp_ruins_t = spr_rect(as, SPR_PLAT_RUINS);
+    const mu_sprite_rect *sp_celestial_t = spr_rect(as, SPR_PLAT_CELESTIAL);
+    const mu_sprite_rect *sp_crystal2_t = spr_rect(as, SPR_PLAT_CRYSTAL2);
+    const mu_sprite_rect *sp_cactus_t = spr_rect(as, SPR_PLAT_CACTUS);
+    const mu_sprite_rect *sp_obsidian_t = spr_rect(as, SPR_PLAT_OBSIDIAN);
+    const mu_sprite_rect *sp_canopy_t = spr_rect(as, SPR_PLAT_CANOPY);
+    const mu_sprite_rect *sp_column_t = spr_rect(as, SPR_PLAT_COLUMN);
+    const mu_sprite_rect *sp_waterfall2_t = spr_rect(as, SPR_PLAT_WATERFALL2);
+    const mu_sprite_rect *sp_portalring_t = spr_rect(as, SPR_PLAT_PORTALRING);
+    const mu_sprite_rect *sp_chest = spr_rect(as, SPR_CHEST);
+    const mu_sprite_rect *sp_portal = spr_rect(as, SPR_PORTAL);
+    const mu_sprite_rect *sp_gust = spr_rect(as, SPR_GUST);
+    const mu_sprite_rect *sp_moon = spr_rect(as, SPR_MOON);
+    const mu_sprite_rect *sp_mochi_skin[3] = { spr_rect(as, SPR_MOCHI_ROSE), spr_rect(as, SPR_MOCHI_MINT), spr_rect(as, SPR_MOCHI_LAVENDER) };
+
+    // 1. Homogeneous Platform Tables
+    bool wrap_on = save_wrap(&w->save);
+    PlatCols sc = cols_solid(&w->solid);
+    uint32_t solid_lim = (w->mode == MODE_START) ? MU_MIN(1u, w->solid.count) : w->solid.count;
+    const mu_sprite_rect *solid_sp[22] = { sp_solid_a, sp_solid_b, sp_snow, sp_frost, sp_phase, sp_crystal, sp_chev,
+                                           sp_spring_t, sp_autumn_t, sp_monsoon_t, sp_desert_t, sp_volcanic_t,
+                                           sp_forest_t, sp_ruins_t, sp_celestial_t, sp_crystal2_t,
+                                           sp_cactus_t, sp_obsidian_t, sp_canopy_t, sp_column_t, sp_waterfall2_t, sp_portalring_t };
+    float ph_scale_d = 1.0f / (1.0f + (float)ascension_at_m(w->max_height * 0.1f) * 0.07f);
+    for (uint32_t i = 0; i < solid_lim; i++) {
+        if (w->solid.variant[i] == 4u && w->solid.phase[i] >= 2.05f * ph_scale_d) continue; /* phase ghost: gone */
+        float py = w->solid.y[i] + w->solid.dip[i];
+        float flex = clampf(w->solid.dip[i] * 0.0065f, -0.05f, 0.09f);
+        float alpha = 1.0f;
+        const mu_sprite_rect *ssp = solid_sp[w->solid.variant[i] < 22u ? w->solid.variant[i] : 0u];
+        if (w->solid.variant[i] == 4u) {
+            if (w->solid.phase[i] >= 1.6f * ph_scale_d) { /* shimmer telegraph */
+                alpha = 0.45f + 0.30f * sinf(w->time * 26.0f);
+                ssp = sp_phase_g;
+            }
+        }
+        push_sprite_rot(&batch_world, ssp,
+                        w->solid.x[i] + w->solid.w[i] * 0.5f, py,
+                        (w->solid.w[i] + 14.0f) * (1.0f + flex), 34.0f * (1.0f - flex * 0.7f),
+                        w->solid.tilt[i], 1, 1, 1, alpha, w->solid.hit_flash[i] * 0.55f);
+    }
+    if (w->mode != MODE_START) {
+        PlatCols mc = cols_moving(&w->moving);
+        PlatCols cc = cols_crumble(&w->crumble);
+        PlatCols spc = cols_spring(&w->spring);
+        draw_plat_sprites_soa(&batch_world, sp_moving,  &mc,  31.0f, w->moving.count);
+        draw_plat_sprites_soa(&batch_world, sp_crumble, &cc,  33.0f, w->crumble.count);
+        draw_plat_sprites_soa(&batch_world, sp_spring,  &spc, 33.0f, w->spring.count);
+        {
+            PlatCols ec = cols_elev(&w->elev);
+            draw_plat_sprites_soa(&batch_world, sp_elev, &ec, 30.0f, w->elev.count);
+            float flip_scale_d = 1.0f / (1.0f + (float)ascension_at_m(w->max_height * 0.1f) * 0.06f);
+            for (uint32_t i = 0; i < w->flip.count; i++) {
+                bool hazard = w->flip.phase[i] >= 2.9f * flip_scale_d;
+                bool warn   = !hazard && w->flip.phase[i] >= 2.4f * flip_scale_d;
+                float fa = warn ? (0.5f + 0.5f * fabsf(sinf(w->time * 18.0f))) : 1.0f;
+                push_sprite_rot(&batch_world, hazard ? sp_lava : sp_crystal,
+                                w->flip.x[i] + w->flip.w[i] * 0.5f, w->flip.base_y[i] + w->flip.dip[i],
+                                w->flip.w[i] + 14.0f, 34.0f,
+                                w->flip.tilt[i], 1, 1, 1, fa, w->flip.hit_flash[i] * 0.55f);
+            }
+        }
+        for (uint32_t i = 0; i < w->spring.count; i++) {
+            float py   = w->spring.y[i] + w->spring.dip[i];
+            if (w->spring.variant[i] == 1u) { /* bell pad: medallion slab, no coil */
+                push_sprite_rot(&batch_world, sp_bell,
+                                w->spring.x[i] + w->spring.w[i] * 0.5f, py - 6.0f,
+                                w->spring.w[i] + 16.0f, 38.0f,
+                                w->spring.tilt[i], 1, 1, 1, 1.0f, w->spring.hit_flash[i] * 0.5f);
+                continue;
+            }
+            float ph_s = 1.0f - w->spring.anim[i];
+            float ext  = (w->spring.anim[i] > 0.0f)
+                ? fmaxf(0.55f, 1.0f + sinf(ph_s * 12.56637f) * expf(-ph_s * 2.5f) * 1.45f)
+                : 1.0f;
+            float coil_h = 13.0f * ext;
+            float cx_p   = w->spring.x[i] + w->spring.w[i] * 0.5f;
+            float sn_p   = sinf(w->spring.tilt[i]), cs_p = cosf(w->spring.tilt[i]);
+            float base_x = cx_p + sn_p * 1.0f, base_y = py - cs_p * 1.0f;
+            float cap_x  = base_x + sn_p * (coil_h - 1.5f), cap_y = base_y - cs_p * (coil_h - 1.5f);
+            float cap_w  = 28.0f * clampf(1.0f + (1.0f - ext) * 0.14f, 0.86f, 1.12f);
+            push_sprite_rot(&batch_world, sp_coil, base_x, base_y, 22.0f, coil_h, w->spring.tilt[i], 1, 1, 1, 1, w->spring.hit_flash[i] * 0.4f);
+            push_sprite_rot(&batch_world, sp_scap, cap_x,  cap_y,  cap_w, 9.5f,   w->spring.tilt[i], 1, 1, 1, 1, w->spring.hit_flash[i] * 0.6f);
+        }
+    }
+
+    if (w->mode != MODE_GAMEOVER) {
+        draw_plat_shadows_soa(&batch_world, sp_glow, sc.x, sc.y, sc.w, sc.dip, sc.tilt, solid_lim, rbx, rby, wrap_on);
+        if (w->mode != MODE_START) {
+            draw_plat_shadows_soa(&batch_world, sp_glow, w->moving.x,  w->moving.y,  w->moving.w,  w->moving.dip,  w->moving.tilt,  w->moving.count,  rbx, rby, wrap_on);
+            draw_plat_shadows_soa(&batch_world, sp_glow, w->spring.x,  w->spring.y,  w->spring.w,  w->spring.dip,  w->spring.tilt,  w->spring.count,  rbx, rby, wrap_on);
+            draw_plat_shadows_soa(&batch_world, sp_glow, w->crumble.x, w->crumble.y, w->crumble.w, w->crumble.dip, w->crumble.tilt, w->crumble.count, rbx, rby, wrap_on);
+            draw_plat_shadows_soa(&batch_world, sp_glow, w->elev.x, w->elev.y, w->elev.w, w->elev.dip, w->elev.tilt, w->elev.count, rbx, rby, wrap_on);
+            draw_plat_shadows_soa(&batch_world, sp_glow, w->flip.x, w->flip.base_y, w->flip.w, w->flip.dip, w->flip.tilt, w->flip.count, rbx, rby, wrap_on);
+        }
+    }
+
+    // 2. Homogeneous Pickup Tables
+    if (w->mode != MODE_START) {
+        PickupCols gc = cols_gems(&w->gems);       draw_pickups_soa(&batch_world, sp_gem,     &gc, 24.0f, w->time);
+        PickupCols cc = cols_power(&w->chilis);    draw_pickups_soa(&batch_world, sp_chili,   &cc, 27.0f, w->time);
+        PickupCols shc = cols_power(&w->shields);  draw_pickups_soa(&batch_world, sp_pshield, &shc, 27.0f, w->time);
+        PickupCols hc = cols_power(&w->hearts);    draw_pickups_soa(&batch_world, sp_heart,   &hc, 27.0f, w->time);
+        PickupCols mgc = cols_power(&w->magnets);  draw_pickups_soa(&batch_world, sp_magnet,  &mgc, 27.0f, w->time);
+        PickupCols conc = cols_power(&w->coins_tbl); draw_pickups_soa(&batch_world, sp_coin, &conc, 24.0f, w->time);
+        PickupCols bpc = cols_power(&w->bumps);    draw_pickups_soa(&batch_world, sp_bumper,  &bpc, 42.0f, w->time);
+        PickupCols chtc = cols_power(&w->chests);  draw_pickups_soa(&batch_world, sp_chest,   &chtc, 34.0f, w->time);
+        PickupCols potc = cols_power(&w->portals); draw_pickups_soa(&batch_world, sp_portal,  &potc, 44.0f, w->time);
+        PickupCols moonc = cols_power(&w->moons);  draw_pickups_soa(&batch_world, sp_moon,    &moonc, 30.0f, w->time);
+    }
+
+    // 3. Homogeneous Pre-blend Particle Tables (puffs, rings, shards — zero type branch!)
+    for (uint32_t i = 0; i < w->puffs.count; i++) {
+        float t  = clampf(w->puffs.life[i] * w->puffs.inv_max_life[i], 0.0f, 1.0f);
+        float sz = w->puffs.size[i] * (1.25f - 0.5f * t);
+        push_sprite_rot(&batch_world, sp_puff, w->puffs.x[i], w->puffs.y[i], sz, sz,
+                        w->puffs.rot[i], w->puffs.r[i], w->puffs.g[i], w->puffs.b[i], w->puffs.a[i] * t, 0);
+    }
+    for (uint32_t i = 0; i < w->rings.count; i++) {
+        float t = clampf(w->rings.life[i] * w->rings.inv_max_life[i], 0.0f, 1.0f);
+        push_sprite(&batch_world, sp_ring, w->rings.x[i], w->rings.y[i], w->rings.size[i], w->rings.size[i],
+                    w->rings.r[i], w->rings.g[i], w->rings.b[i], w->rings.a[i] * t * t, 0.0f);
+    }
+    for (uint32_t i = 0; i < w->shards.count; i++) {
+        float t = clampf(w->shards.life[i] * w->shards.inv_max_life[i], 0.0f, 1.0f);
+        push_sprite_rot(&batch_world, sp_shards[w->shards.variant[i] & 1u], w->shards.x[i], w->shards.y[i],
+                        w->shards.size[i], w->shards.size[i] * 0.85f, w->shards.rot[i], 1, 1, 1, t, 0);
+    }
+    for (uint32_t i = 0; i < w->hazards.count; i++) {
+        push_sprite_rot(&batch_world, sp_hazard, w->hazards.x[i], w->hazards.y[i],
+                        26.0f, 62.0f, sinf(w->time * 3.0f + (float)i) * 0.18f, 1, 1, 1, 0.95f, 0);
+    }
+    if (w->gust_t > 0.0f && w->mode == MODE_PLAYING) {
+        push_sprite_rot(&batch_world, sp_gust, rbx - w->gust_dir * 30.0f, rby + 4.0f,
+                        54.0f, 32.0f, (w->gust_dir > 0.0f) ? 0.0f : 3.14159f, 1, 1, 1, 0.85f, 0);
+    }
+
+    uint32_t world_pre_count = (batch_world.count - world_pre_start) / 4u;
+    uint32_t world_add_start = batch_world.count / 4u;
+
+    // 4. Additive glows, ambient motes, speed streaks, hero halo, & sparks
+    if (w->mode != MODE_START) {
+        PickupCols gc  = cols_gems(&w->gems);      draw_pickup_glows_soa(&batch_world, sp_glow, &gc,  44.0f, 1.0f, 0.82f, 0.34f, 1.00f, w->time);
+        PickupCols cc  = cols_power(&w->chilis);   draw_pickup_glows_soa(&batch_world, sp_glow, &cc,  50.0f, 1.0f, 0.45f, 0.22f, 1.25f, w->time);
+        PickupCols shc = cols_power(&w->shields);  draw_pickup_glows_soa(&batch_world, sp_glow, &shc, 50.0f, 1.0f, 0.88f, 0.42f, 1.20f, w->time);
+        PickupCols hc  = cols_power(&w->hearts);   draw_pickup_glows_soa(&batch_world, sp_glow, &hc,  50.0f, 1.0f, 0.48f, 0.46f, 1.30f, w->time);
+
+        float span_h = w->logical_h + 80.0f;
+        float alt_m  = fmaxf(0.0f, -rcam_y / 10.0f);
+        float night  = clampf((alt_m - 600.0f) / 450.0f, 0.0f, 1.0f);
+        for (int m = 0; m < 12; m++) {
+            float seed = (float)m * 1.618f;
+            float px   = 22.0f + fmodf((float)m * 97.0f + sinf(w->time * (0.45f + 0.07f * (float)(m & 3)) + seed * 4.0f) * 18.0f + LOGICAL_W, LOGICAL_W - 44.0f);
+            float py_r = fmodf(seed * 240.0f + w->time * (8.0f + (float)(m % 3) * 4.0f) - rcam_y * (0.62f + 0.08f * (float)(m & 3)), span_h);
+            if (py_r < 0.0f) py_r += span_h;
+            float tw = 0.5f + 0.5f * sinf(w->time * (2.2f + (float)(m % 5) * 0.5f) + seed * 9.0f);
+            float sz = (6.0f + (float)(m % 3) * 2.2f) * (0.85f + 0.30f * tw);
+            push_sprite(&batch_world, sp_glow, px, rcam_y - 40.0f + py_r, sz, sz,
+                        1.0f, 0.96f - 0.04f * night, 0.80f - 0.10f * night, (0.12f + 0.16f * night) * tw, 0.0f);
+        }
+    }
+    if (w->mode == MODE_PLAYING && w->vy < -720.0f) {
+        float surge  = clampf((-w->vy - 720.0f) / 420.0f, 0.0f, 1.0f);
+        float span_h = w->logical_h + 120.0f;
+        for (int s = 0; s < 7; s++) {
+            float sx   = 28.0f + fmodf((float)s * 137.0f + 43.0f, LOGICAL_W - 56.0f);
+            float sy_r = fmodf(w->time * (520.0f + (float)(s % 3) * 140.0f) + (float)s * 173.0f - rcam_y * 0.85f, span_h);
+            if (sy_r < 0.0f) sy_r += span_h;
+            push_sprite(&batch_world, sp_glow, sx, rcam_y - 60.0f + sy_r, 3.6f, 46.0f + (float)(s % 3) * 20.0f,
+                        1.0f, 0.97f, 0.88f, (0.14f + 0.14f * surge) * surge, 0.0f);
+        }
+    }
+    if (w->mode != MODE_GAMEOVER) {
+        float streak_f = clampf((float)(w->combo - 4) / 6.0f, 0.0f, 1.0f);
+        float speed_f  = clampf((-w->vy - 680.0f) / 480.0f, 0.0f, 1.0f);
+        float angry_f  = (w->angry_t > 0.0f) ? 1.0f : 0.0f;
+        float halo_sz  = 56.0f + 16.0f * streak_f + 10.0f * speed_f + 18.0f * angry_f + 4.0f * sinf(w->time * 8.0f) * fmaxf(streak_f, angry_f);
+        float halo_a   = 0.22f + 0.16f * streak_f + 0.08f * speed_f + 0.20f * angry_f;
+        float hg = lerpf(0.78f + 0.12f * streak_f, 0.46f, angry_f);
+        float hb = lerpf(0.36f + 0.18f * streak_f, 0.20f, angry_f);
+        push_sprite(&batch_world, sp_glow, rbx, rby, halo_sz, halo_sz, 1.0f, hg, hb, halo_a, 0.0f);
+        if (wrap_on) {
+            if (rbx < BALL_R + 8.0f)              push_sprite(&batch_world, sp_glow, rbx + LOGICAL_W, rby, halo_sz, halo_sz, 1.0f, hg, hb, halo_a, 0.0f);
+            else if (rbx > LOGICAL_W - BALL_R - 8.0f) push_sprite(&batch_world, sp_glow, rbx - LOGICAL_W, rby, halo_sz, halo_sz, 1.0f, hg, hb, halo_a, 0.0f);
+        }
+    }
+    if (w->wrap_fx_t > 0.01f && w->mode != MODE_START) {
+        float ph = 84.0f * (1.25f - 0.35f * w->wrap_fx_t);
+        float pa = 0.42f * w->wrap_fx_t;
+        push_sprite(&batch_world, sp_glow, 0.0f,      w->wrap_fx_y, 20.0f, ph, 1.0f, 0.92f, 0.62f, pa, 0.0f);
+        push_sprite(&batch_world, sp_glow, LOGICAL_W, w->wrap_fx_y, 20.0f, ph, 1.0f, 0.92f, 0.62f, pa, 0.0f);
+    }
+    for (uint32_t i = 0; i < w->sparks.count; i++) {
+        float t  = clampf(w->sparks.life[i] * w->sparks.inv_max_life[i], 0.0f, 1.0f);
+        float sz = w->sparks.size[i] * (0.4f + 0.8f * t);
+        push_sprite_rot(&batch_world, sp_spark, w->sparks.x[i], w->sparks.y[i], sz, sz,
+                        w->sparks.rot[i], w->sparks.r[i], w->sparks.g[i], w->sparks.b[i], w->sparks.a[i] * t, 0);
+    }
+    uint32_t world_add_count = (batch_world.count / 4u) - world_add_start;
+
+    // 5. Soft-body Hero Orb + Ribbon Trail + Face Expressions + Wearables
+    uint32_t bv_cnt = 0;
+    float big_f = (w->angry_t > 0.0f) ? 1.22f : 1.0f; /* boost = bigger Mochi */
+    float rx = BALL_R * w->squash_x * big_f, ry = BALL_R * w->squash_y * big_f;
+    float tilt = clampf(w->vx * 0.00055f, -0.26f, 0.26f);
+
+    int copies = 1;
+    float xs[2] = { rbx, 0 };
+    if (wrap_on) {
+        if (rbx < BALL_R + 8.0f)              { xs[1] = rbx + LOGICAL_W; copies = 2; }
+        else if (rbx > LOGICAL_W - BALL_R - 8.0f) { xs[1] = rbx - LOGICAL_W; copies = 2; }
+    }
+    bool hero_visible = (w->mode != MODE_GAMEOVER) &&
+                        (w->life_invuln_t <= 0.0f || fmodf(w->life_invuln_t, 0.16f) > 0.06f);
+
+    // Back slot (wings / cape / backpack) goes behind the orb.
+    uint32_t hero_back_start = batch_world.count / 4u;
+    if (hero_visible) {
+        for (int c = 0; c < copies; c++) {
+            draw_hero_cosmetics(&batch_world, as, w, true, xs[c], rby, rx, ry, tilt, 1.0f);
+        }
+    }
+    uint32_t hero_back_count = (batch_world.count / 4u) - hero_back_start;
+
+    uint32_t face_start = batch_world.count / 4u;
+    if (w->mode != MODE_GAMEOVER) {
+        emit_trail(bv, &bv_cnt, MAX_BLOB_VERTS, w, rbx, rby);
+
+        float panic    = eval_panic(w);
+        bool  is_angry = (w->angry_t > 0.0f);
+        const mu_sprite_rect *sp_eye = spr_rect(as, SPR_EYE_OPEN);
+        if (is_angry) sp_eye = spr_rect(as, SPR_EYE_ANGRY);
+        else if (w->blink_t < 0.0f && panic <= 0.05f) sp_eye = spr_rect(as, SPR_EYE_BLINK);
+        else if (w->happy_t > 0.0f) sp_eye = spr_rect(as, SPR_EYE_HAPPY);
+        else if (w->vy > 420.0f || panic > 0.05f) sp_eye = spr_rect(as, SPR_EYE_EFFORT);
+        const mu_sprite_rect *sp_cheek = spr_rect(as, SPR_CHEEK);
+        const mu_sprite_rect *sp_mouth = spr_rect(as, (is_angry || w->happy_t > 0.0f || w->vy > 480.0f || panic > 0.05f)
+                                                       ? SPR_MOUTH_O : SPR_MOUTH_SMILE);
+        float eye_sc = 1.0f + 0.16f * panic;
+        float brow_l = is_angry ?  0.34f : 0.0f;
+        float brow_r = is_angry ? -0.34f : 0.0f;
+        float gaze_x = clampf(w->vx * 0.008f, -3.5f, 3.5f);
+        float gaze_y = clampf(w->vy * 0.003f, -2.5f, 2.5f);
+        float sn_t = sinf(tilt), cs_t = cosf(tilt);
+
+        for (int c = 0; c < copies; c++) {
+            float bx = xs[c];
+            if (hero_visible) {
+                emit_orb(bv, &bv_cnt, MAX_BLOB_VERTS, bx, rby, rx, ry, tilt, is_angry ? 1.0f : 0.0f, w->save.mochi_tint);
+                push_sprite_rot(&batch_world, sp_sprout, bx + sn_t * (ry * 0.84f), rby - cs_t * (ry * 0.84f),
+                                23.0f, 18.5f, tilt + w->sprout_ang, 1, 1, 1, 1.0f, 0);
+                float ex = bx + gaze_x, ey = rby - 1.5f + gaze_y;
+                push_sprite_rot(&batch_world, sp_cheek, ex - 7.8f * w->squash_x, ey + 3.8f * w->squash_y, 8.6f, 5.2f, tilt, 1, 1, 1, 0.90f, 0);
+                push_sprite_rot(&batch_world, sp_cheek, ex + 7.8f * w->squash_x, ey + 3.8f * w->squash_y, 8.6f, 5.2f, tilt, 1, 1, 1, 0.90f, 0);
+                push_sprite_rot(&batch_world, sp_eye,   ex - 5.2f * w->squash_x, ey, 8.6f * eye_sc, 8.6f * eye_sc, tilt + brow_l, 1, 1, 1, 1.0f, 0);
+                push_sprite_rot(&batch_world, sp_eye,   ex + 5.2f * w->squash_x, ey, 8.6f * eye_sc, 8.6f * eye_sc, tilt + brow_r, 1, 1, 1, 1.0f, 0);
+                push_sprite_rot(&batch_world, sp_mouth, ex, ey + 5.0f * w->squash_y, 6.4f * (1.0f + 0.12f * panic), 6.4f * (1.0f + 0.12f * panic), tilt, 1, 1, 1, 0.95f, 0);
+                draw_hero_cosmetics(&batch_world, as, w, false, bx, rby, rx, ry, tilt, 1.0f);
+            }
+            if (w->shield_t > 0.0f && (w->shield_t >= 2.0f || fmodf(w->shield_t, 0.24f) > 0.09f)) {
+                float bsz = 54.0f * (1.0f + 0.04f * sinf(w->time * 6.0f));
+                push_sprite_rot(&batch_world, sp_bubble, bx, rby, bsz, bsz, sinf(w->time * 2.0f) * 0.08f, 1, 1, 1, 0.92f, 0);
+            }
+        }
+    }
+    uint32_t face_count = (batch_world.count / 4u) - face_start;
+
+    // 6. Screen-space UI (Composite pass: SDF cards + Atlas icons + Crisp Text)
+    uint32_t ui_atlas_start = batch_world.count / 4u;
+    float uis = ui->uis, sw = ui->sw, sh = ui->sh;
+
+    float panic_ui = eval_panic(w);
+    if (panic_ui > 0.01f) {
+        float pulse = 0.72f + 0.28f * sinf(w->time * 16.0f);
+        push_sprite(&batch_world, sp_glow, sw * 0.5f, sh * 1.03f, sw * 1.55f, sh * 0.34f,
+                    1.0f, 0.48f, 0.22f, 0.34f * panic_ui * pulse, 0.0f);
+    }
+
+    if (w->mode == MODE_PAUSED || w->mode == MODE_GAMEOVER) {
+        push_sdf_box(&batch_world, (Rect){ -4, -4, sw + 8, sh + 8 }, 0.0f, 0.0f, 0.05f, 0.04f, 0.10f, 0.68f, 0, 0, 0);
+    }
+
+    if (w->mode == MODE_PLAYING || w->mode == MODE_PAUSED) {
+        Rect hud_pill = { 14.0f * uis, ui->safe_top - 4.0f * uis, 128.0f * uis, 60.0f * uis };
+        push_sdf_box(&batch_world, hud_pill, 16.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+
+        Rect hpill = { 166.0f * uis, ui->safe_top + 6.0f * uis, 86.0f * uis, 30.0f * uis };
+        push_sdf_box(&batch_world, hpill, 15.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+        for (int h = 0; h < MAX_LIVES; h++) {
+            float hx  = hpill.x + (19.0f + 24.0f * (float)h) * uis;
+            float hy  = hpill.y + 15.0f * uis;
+            float hsc = (h < w->lives && w->life_pop_t > 0.0f) ? (1.0f + 0.26f * w->life_pop_t) : 1.0f;
+            push_sprite(&batch_world, (h < w->lives) ? sp_heart : sp_heart0, hx, hy, 18.0f * uis * hsc, 18.0f * uis * hsc, 1, 1, 1, 0.98f, 0.0f);
+        }
+
+        push_sdf_box(&batch_world, ui->btn_sound, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+        push_sdf_box(&batch_world, ui->btn_pause, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+        const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
+        const mu_sprite_rect *ic_ps  = spr_rect(as, w->mode == MODE_PAUSED ? SPR_ICO_PLAY : SPR_ICO_PAUSE);
+        push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+        push_sprite(&batch_world, ic_ps,  ui->btn_pause.x + ui->btn_pause.w * 0.5f, ui->btn_pause.y + ui->btn_pause.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+
+        if (w->combo >= 3) {
+#ifdef MUGFX_DIAGNOSTICS
+            float sx_badge = 70.0f * uis;
+#else
+            float sx_badge = 14.0f * uis;
+#endif
+            Rect badge = { sx_badge, ui->safe_top + 61.0f * uis, 108.0f * uis, 26.0f * uis };
+            push_sdf_box(&batch_world, badge, 13.0f * uis, 1.5f * uis, 0.98f, 0.78f, 0.30f, 0.98f, 0.15f, 0.11f, 0.22f);
+        }
+
+        if (w->angry_t > 0.01f) {
+            float bar_x = sw - 134.0f * uis, bar_y = ui->safe_top + 52.0f * uis;
+            push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.92f, 0.30f, 0.22f, 0.94f, 0.15f, 0.11f, 0.22f);
+            float af = clampf(w->angry_t / 4.0f, 0.0f, 1.0f);
+            push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * af, 3.0f * uis }, 1.5f * uis, 0, 1.0f, 0.88f, 0.42f, 0.96f, 0, 0, 0);
+        }
+
+        if (w->shield_t > 0.01f) {
+            float bar_x = sw - 134.0f * uis, bar_y = ui->safe_top + ((w->angry_t > 0.01f) ? 84.0f : 52.0f) * uis;
+            push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.85f, 0.62f, 0.18f, 0.94f, 0.15f, 0.11f, 0.22f);
+            float sf = clampf(w->shield_t / 9.0f, 0.0f, 1.0f);
+            push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * sf, 3.0f * uis }, 1.5f * uis, 0, 1.0f, 0.96f, 0.72f, 0.96f, 0, 0, 0);
+        }
+
+        if (w->banner_t > 0.01f) {
+            float bf    = clampf(w->banner_t * 2.4f, 0.0f, 1.0f);
+            float slide = (1.0f - clampf((2.2f - w->banner_t) * 5.0f, 0.0f, 1.0f)) * 10.0f * uis;
+            float bw_ui = (w->banner_kind == 1) ? 168.0f * uis : 228.0f * uis;
+            Rect  bpill = { (sw - bw_ui) * 0.5f, ui->safe_top + 98.0f * uis - slide, bw_ui, 30.0f * uis };
+            if (w->banner_kind == 1) {
+                push_sdf_box(&batch_world, bpill, 15.0f * uis, 1.8f * uis, 0.99f, 0.78f, 0.30f, 0.98f * bf, 0.15f, 0.11f, 0.22f * bf);
+            } else {
+                push_sdf_box(&batch_world, bpill, 15.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.80f * bf, 0.38f, 0.32f, 0.54f * bf);
+            }
+        }
+
+#ifdef MUGFX_DIAGNOSTICS
+        if (w->mode == MODE_PLAYING) {
+            push_sdf_box(&batch_world, ui->btn_dbg, 10.0f * uis, 1.2f * uis,
+                         w->dbg_open ? 0.99f : 0.15f, w->dbg_open ? 0.78f : 0.11f, w->dbg_open ? 0.30f : 0.22f, 0.80f,
+                         0.38f, 0.32f, 0.54f);
+            if (w->dbg_open) {
+                for (int k = 0; k < 6; k++) {
+                    bool hi = (k == 5 && w->dbg_god);
+                    push_sdf_box(&batch_world, ui->dbg_cmds[k], 8.0f * uis, 1.2f * uis,
+                                 hi ? 0.99f : 0.15f, hi ? 0.78f : 0.11f, hi ? 0.30f : 0.22f, 0.88f, 0.42f, 0.36f, 0.58f);
+                }
+            }
+        }
+#endif
+    }
+
+    if (w->mode == MODE_START) {
+        push_sdf_box(&batch_world, ui->btn_wrap_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+        push_sdf_box(&batch_world, ui->btn_sound,    13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+        const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
+        push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+        if (!w->tut_open && !w->shop_open) {
+            Rect hb = ui->btn_help;
+            if (w->pressed_btn == 25) hb.y += 1.5f * uis;
+            push_sdf_box(&batch_world, hb, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.99f, 0.78f, 0.30f);
+            Rect sb2 = ui->btn_shop;
+            if (w->pressed_btn == 26) sb2.y += 1.5f * uis;
+            push_sdf_box(&batch_world, sb2, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sprite(&batch_world, sp_coin, sb2.x + 15.0f * uis, sb2.y + sb2.h * 0.5f, 20.0f * uis, 20.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+        }
+
+        float p_dy = (w->pressed_btn == 1) ? 3.5f * uis : 0.0f;
+        Rect bsh  = ui->btn_play; bsh.y  += 5.0f * uis;
+        Rect pbtn = ui->btn_play; pbtn.y += p_dy;
+        push_sdf_box(&batch_world, bsh,  18.0f * uis, 0.0f,       0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, pbtn, 18.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+
+        Rect leg = { (sw - 332.0f * uis) * 0.5f, sh * 0.525f, 332.0f * uis, 82.0f * uis };
+        push_sdf_box(&batch_world, leg, 16.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.78f, 0.36f, 0.30f, 0.48f);
+        const mu_sprite_rect *leg_sp[4] = { sp_solid_a, sp_spring, sp_moving, sp_crumble };
+        for (int k = 0; k < 4; k++) {
+            float lx = leg.x + (44.0f + 81.0f * (float)k) * uis;
+            float ly = leg.y + 27.0f * uis;
+            push_sprite(&batch_world, leg_sp[k], lx, ly, 44.0f * uis + 14.0f, 21.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+            if (k == 1) {
+                push_sprite(&batch_world, sp_coil, lx, ly - 0.5f * uis, 13.0f * uis, 7.5f * uis, 1, 1, 1, 1, 0.0f);
+                push_sprite(&batch_world, sp_scap, lx, ly - 7.5f * uis, 18.0f * uis, 6.0f * uis, 1, 1, 1, 1, 0.0f);
+            }
+        }
+
+        if (w->save.count > 0u) {
+            float card_h = (44.0f + 26.0f * (float)w->save.count) * uis;
+            Rect hs = { (sw - 280.0f * uis) * 0.5f, sh * 0.65f, 280.0f * uis, card_h };
+            push_sdf_box(&batch_world, hs, 16.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.76f, 0.36f, 0.30f, 0.48f);
+        }
+
+        for (int s = 0; s < COS_SLOT_COUNT; s++) {
+            Rect r = ui->cos_btn[s];
+            if (w->pressed_btn == 20 + s) r.y += 1.5f * uis;
+            bool worn = w->save.equipped[s] != COS_NONE;
+            push_sdf_box(&batch_world, r, 10.0f * uis, 1.2f * uis,
+                         0.22f, 0.19f, 0.34f, 0.92f,
+                         worn ? 0.99f : 0.42f, worn ? 0.78f : 0.36f, worn ? 0.30f : 0.58f);
+        }
+
+        if (w->tut_open) {
+            Rect tc = ui->tut_card;
+            push_sdf_box(&batch_world, (Rect){ 0.0f, 0.0f, sw, sh }, 0.0f, 0.0f, 0.08f, 0.06f, 0.15f, 0.62f, 0, 0, 0);
+            push_sdf_box(&batch_world, tc, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.96f, 0.38f, 0.32f, 0.52f);
+            float tb_dy = (w->pressed_btn == 24) ? 3.5f * uis : 0.0f;
+            Rect tbsh = ui->btn_tut; tbsh.y += 5.0f * uis;
+            Rect tbtn = ui->btn_tut; tbtn.y += tb_dy;
+            push_sdf_box(&batch_world, tbsh, 15.0f * uis, 0.0f, 0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
+            push_sdf_box(&batch_world, tbtn, 15.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+            const mu_sprite_rect *tut_sp[5] = { sp_sprout, sp_solid_a, sp_spring, sp_gem, sp_crumble };
+            for (int k = 0; k < 5; k++) {
+                float ry = tc.y + (86.0f + 44.0f * (float)k) * uis;
+                push_sprite(&batch_world, tut_sp[k], tc.x + 42.0f * uis, ry, 40.0f * uis, 30.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+                if (k == 3) {
+                    push_sprite(&batch_world, sp_chili, tc.x + 78.0f * uis, ry, 28.0f * uis, 28.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+                    push_sprite(&batch_world, sp_pshield, tc.x + 108.0f * uis, ry, 28.0f * uis, 28.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+                }
+            }
+        }
+
+        if (w->shop_open) {
+            Rect sc2 = ui->shop_card;
+            push_sdf_box(&batch_world, (Rect){ 0.0f, 0.0f, sw, sh }, 0.0f, 0.0f, 0.08f, 0.06f, 0.15f, 0.62f, 0, 0, 0);
+            push_sdf_box(&batch_world, sc2, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.96f, 0.38f, 0.32f, 0.52f);
+            for (int t = 0; t < 4; t++) {
+                Rect r = ui->shop_tint[t];
+                if (w->pressed_btn == 30 + t) r.y += 1.5f * uis;
+                bool owned = (w->save.tint_owned & (1u << t)) != 0u;
+                bool worn  = (w->save.mochi_tint == (uint8_t)t);
+                push_sdf_box(&batch_world, r, 10.0f * uis, 1.5f * uis,
+                             0.22f, 0.19f, 0.34f, 0.92f,
+                             worn ? 0.99f : owned ? 0.42f : 0.99f,
+                             worn ? 0.78f : owned ? 0.36f : 0.78f,
+                             worn ? 0.30f : owned ? 0.58f : 0.30f);
+                if (t > 0) {
+                    push_sprite(&batch_world, sp_mochi_skin[t - 1], r.x + r.w * 0.5f, r.y + 16.0f * uis, 30.0f * uis, 30.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+                }
+            }
+            for (int b = 0; b < 3; b++) {
+                Rect r = ui->shop_buy[b];
+                if (w->pressed_btn == 40 + b) r.y += 1.5f * uis;
+                int32_t it = shop_featured_item(&w->save, b);
+                push_sdf_box(&batch_world, r, 12.0f * uis, 1.5f * uis,
+                             0.22f, 0.19f, 0.34f, 0.92f,
+                             it > 0 ? 0.99f : 0.42f, it > 0 ? 0.78f : 0.36f, it > 0 ? 0.30f : 0.58f);
+            }
+            float sh_dy = (w->pressed_btn == 27) ? 3.5f * uis : 0.0f;
+            Rect shsh = ui->shop_close; shsh.y += 5.0f * uis;
+            Rect shbtn = ui->shop_close; shbtn.y += sh_dy;
+            push_sdf_box(&batch_world, shsh, 15.0f * uis, 0.0f, 0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
+            push_sdf_box(&batch_world, shbtn, 15.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+        }
+#ifdef MUGFX_DIAGNOSTICS
+        if (!w->tut_open && !w->shop_open)
+        push_sdf_box(&batch_world, (Rect){ 74.0f * uis, ui->safe_top + 64.0f * uis, 118.0f * uis, 24.0f * uis },
+                     11.0f * uis, 1.2f * uis, 0.15f, 0.11f, 0.22f, 0.72f, 0.99f, 0.78f, 0.30f);
+#endif
+    } else if (w->mode == MODE_PAUSED) {
+        Rect card = { (sw - 292.0f * uis) * 0.5f, sh * 0.24f, 292.0f * uis, 386.0f * uis };
+        push_sdf_box(&batch_world, card, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.94f, 0.38f, 0.32f, 0.52f);
+        Rect rsh = ui->btn_resume; rsh.y += 4.0f * uis;
+        push_sdf_box(&batch_world, rsh,                 15.0f * uis, 0,          0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, ui->btn_resume,      15.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+        push_sdf_box(&batch_world, ui->btn_restart,     15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_sound_modal, 15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_wrap_modal,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_menu,        15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+    } else if (w->mode == MODE_GAMEOVER) {
+        float hs_h = (w->save.count > 0u) ? (44.0f + 24.0f * (float)w->save.count) * uis : 0.0f;
+        float go_y = sh * 0.16f, hs_y = sh * 0.55f;
+        float go_h = (w->save.count > 0u) ? ((hs_y - go_y) + hs_h + 24.0f * uis) : 330.0f * uis;
+        push_sdf_box(&batch_world, (Rect){ (sw - 316.0f * uis) * 0.5f, go_y, 316.0f * uis, go_h }, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.92f, 0.38f, 0.32f, 0.52f);
+        if (w->is_new_best) {
+            push_sdf_box(&batch_world, (Rect){ (sw - 178.0f * uis) * 0.5f, sh * 0.255f, 178.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+        }
+        Rect bsh = ui->btn_replay; bsh.y += 5.0f * uis;
+        push_sdf_box(&batch_world, bsh, 18.0f * uis, 0,          0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, ui->btn_replay, 18.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+        Rect msh = ui->btn_menu_go; msh.y += 5.0f * uis;
+        push_sdf_box(&batch_world, msh, 18.0f * uis, 0,          0.10f, 0.08f, 0.17f, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, ui->btn_menu_go, 18.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        if (w->save.count > 0u) {
+            push_sdf_box(&batch_world, (Rect){ (sw - 266.0f * uis) * 0.5f, hs_y, 266.0f * uis, hs_h }, 14.0f * uis, 1.5f * uis, 0.10f, 0.08f, 0.17f, 0.84f, 0.28f, 0.24f, 0.40f);
+        }
+    }
+
+    uint32_t ui_atlas_count = (batch_world.count / 4u) - ui_atlas_start;
+    uint32_t ui_text_start  = batch_world.count / 4u;
+
+    // 7. Crisp Screen-space Text
+    for (uint32_t i = 0; i < w->floats.count; i++) {
+        float sx = w->floats.x[i] * w->scale + w->shake_x;
+        float sy = (w->floats.y[i] - rcam_y) * w->scale + w->shake_y;
+        float a  = clampf((w->floats.life[i] * w->floats.inv_max_life[i]) * 1.8f, 0.0f, 1.0f);
+        push_text(&batch_world, as, w->floats.text[i], sx, sy, 19.0f * uis * w->floats.scale[i], 0,
+                  w->floats.r[i], w->floats.g[i], w->floats.b[i], a, true);
+    }
+
+    char buf[96];
+    if (w->mode == MODE_PLAYING || w->mode == MODE_PAUSED) {
+        snprintf(buf, sizeof buf, "%d", w->score);
+        push_text(&batch_world, as, buf, 26.0f * uis, ui->safe_top + 4.0f * uis,
+                  32.0f * uis * (1.0f + 0.22f * w->score_pop), -1, 1.0f, 0.98f, 0.94f, 0.98f, true);
+
+        int32_t best = (w->save.count > 0u && w->save.scores[0].score > w->score) ? w->save.scores[0].score : w->score;
+        snprintf(buf, sizeof buf, "BEST %d", best);
+        push_text(&batch_world, as, buf, 27.0f * uis, ui->safe_top + 37.0f * uis, 12.5f * uis, -1, 0.88f, 0.86f, 0.95f, 0.78f, false);
+
+        if (w->combo >= 3) {
+            snprintf(buf, sizeof buf, "x%d STREAK", w->combo);
+#ifdef MUGFX_DIAGNOSTICS
+            float stx = 124.0f * uis;
+#else
+            float stx = 68.0f * uis;
+#endif
+            push_text(&batch_world, as, buf, stx, ui->safe_top + 66.0f * uis, 14.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        }
+        if (w->angry_t > 0.01f) {
+            push_text(&batch_world, as, "ANGRY 2X", sw - 74.0f * uis, ui->safe_top + 54.0f * uis, 12.5f * uis, 0, 1.0f, 0.97f, 0.92f, 0.98f, false);
+        }
+        if (w->shield_t > 0.01f) {
+            float ty = ui->safe_top + ((w->angry_t > 0.01f) ? 86.0f : 54.0f) * uis;
+            push_text(&batch_world, as, "SHIELD", sw - 74.0f * uis, ty, 12.5f * uis, 0, 0.15f, 0.11f, 0.22f, 0.98f, false);
+        }
+        if (w->banner_t > 0.01f) {
+            float bf    = clampf(w->banner_t * 2.4f, 0.0f, 1.0f);
+            float slide = (1.0f - clampf((2.2f - w->banner_t) * 5.0f, 0.0f, 1.0f)) * 10.0f * uis;
+            float by_ui = ui->safe_top + 105.0f * uis - slide;
+            if (w->banner_kind == 1) push_text(&batch_world, as, w->banner_text, sw * 0.5f, by_ui, 16.5f * uis, 0, 0.15f, 0.11f, 0.22f, bf, false);
+            else                     push_text(&batch_world, as, w->banner_text, sw * 0.5f, by_ui + 1.0f * uis, 14.5f * uis, 0, 1.0f, 0.96f, 0.88f, bf, false);
+        }
+        if (w->mode == MODE_PLAYING && w->touch_hint_a > 0.02f) {
+            push_text(&batch_world, as, "DRAG TO STEER", sw * 0.5f, sh * 0.82f, 16.0f * uis, 0, 1.0f, 0.98f, 0.92f, 0.90f * w->touch_hint_a, true);
+        }
+#ifdef MUGFX_DIAGNOSTICS
+        if (w->mode == MODE_PLAYING) {
+            push_text(&batch_world, as, "DBG", ui->btn_dbg.x + ui->btn_dbg.w * 0.5f, ui->btn_dbg.y + 6.0f * uis,
+                      11.5f * uis, 0, w->dbg_open ? 0.15f : 0.98f, w->dbg_open ? 0.11f : 0.96f, w->dbg_open ? 0.22f : 0.92f, 0.96f, false);
+            if (w->dbg_open) {
+                const char *dlabels[6] = { "ANGRY", "SHIELD", "-LIFE", "+HEART", "+250M", w->dbg_god ? "GOD:ON" : "GOD:OFF" };
+                for (int k = 0; k < 6; k++) {
+                    bool hi = (k == 5 && w->dbg_god);
+                    push_text(&batch_world, as, dlabels[k],
+                              ui->dbg_cmds[k].x + ui->dbg_cmds[k].w * 0.5f, ui->dbg_cmds[k].y + 6.0f * uis,
+                              11.0f * uis, 0, hi ? 0.15f : 0.96f, hi ? 0.11f : 0.95f, hi ? 0.22f : 0.92f, 0.96f, false);
+                }
+                if (w->dbg_dt_valid) {
+                    snprintf(buf, sizeof buf, "FPS:%d SIM:%uus HZ:%.0f M:%.1f D:%llu R:%u",
+                             (int)(w->dbg_fps + 0.5f), w->dbg_sim_us, w->dbg_refresh_hz,
+                             w->dbg_margin_ms, (unsigned long long)w->dbg_misses, w->dbg_rot_deg);
+                } else {
+                    snprintf(buf, sizeof buf, "FPS:%d SIM:%uus P:%u+%u+%u+%u PT:%u R:%u",
+                             (int)(w->dbg_fps + 0.5f), w->dbg_sim_us,
+                             w->solid.count, w->moving.count, w->spring.count, w->crumble.count,
+                             w->puffs.count + w->sparks.count + w->rings.count + w->shards.count, w->dbg_rot_deg);
+                }
+                push_text(&batch_world, as, buf, 14.0f * uis, ui->btn_dbg.y + 29.0f * uis,
+                          10.5f * uis, -1, 1.0f, 0.96f, 0.80f, 0.95f, true);
+            }
+        }
+#endif
+    }
+
+    if (w->mode == MODE_START) {
+      if (!w->tut_open && !w->shop_open) {
+        push_text(&batch_world, as, save_wrap(&w->save) ? "WRAP: ON" : "WRAP: OFF",
+                  ui->btn_wrap_top.x + ui->btn_wrap_top.w * 0.5f, ui->btn_wrap_top.y + 14.0f * uis,
+                  14.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+        push_text(&batch_world, as, "BOUNCE UP", sw * 0.5f, sh * 0.11f, 52.0f * uis, 0, 1.0f, 0.99f, 0.95f, 1.0f, true);
+        push_text(&batch_world, as, "Climb the sunlit sky. Don't fall.", sw * 0.5f, sh * 0.195f, 16.0f * uis, 0, 1.0f, 0.97f, 0.92f, 0.92f, true);
+        float p_dy = (w->pressed_btn == 1) ? 3.5f * uis : 0.0f;
+        push_text(&batch_world, as, "PLAY", sw * 0.5f, ui->btn_play.y + 17.0f * uis + p_dy, 26.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+
+        const char *labels[4] = { "Solid", "Spring", "Moving", "Fragile" };
+        float leg_x0 = (sw - 332.0f * uis) * 0.5f;
+        for (int k = 0; k < 4; k++) {
+            push_text(&batch_world, as, labels[k], leg_x0 + (44.0f + 81.0f * (float)k) * uis, sh * 0.525f + 53.0f * uis,
+                      13.0f * uis, 0, 0.92f, 0.92f, 0.96f, 0.92f, false);
+        }
+        if (w->save.count > 0u) {
+            float hs_y = sh * 0.65f, hs_x = (sw - 280.0f * uis) * 0.5f;
+            push_text(&batch_world, as, "HIGH SCORES", sw * 0.5f, hs_y + 12.0f * uis, 12.5f * uis, 0, 0.78f, 0.76f, 0.88f, 0.85f, false);
+            for (uint32_t i = 0; i < w->save.count; i++) {
+                float ry = hs_y + (36.0f + 24.0f * (float)i) * uis;
+                snprintf(buf, sizeof buf, "%u.", i + 1u);
+                push_text(&batch_world, as, buf, hs_x + 22.0f * uis, ry, 14.5f * uis, -1, 0.70f, 0.68f, 0.82f, 0.80f, false);
+                snprintf(buf, sizeof buf, "%d", w->save.scores[i].score);
+                push_text(&batch_world, as, buf, hs_x + 52.0f * uis, ry, 15.5f * uis, -1, 0.99f, 0.97f, 0.92f, 0.98f, false);
+                snprintf(buf, sizeof buf, "%dm", w->save.scores[i].alt_m);
+                push_text(&batch_world, as, buf, hs_x + 258.0f * uis, ry, 13.5f * uis, 1, 0.78f, 0.78f, 0.88f, 0.75f, false);
+            }
+        }
+
+        for (int s = 0; s < COS_SLOT_COUNT; s++) {
+            Rect r = ui->cos_btn[s];
+            if (w->pressed_btn == 20 + s) r.y += 1.5f * uis;
+            uint32_t have = cosmetic_unlocked_count(&w->save, (CosSlot)s);
+            uint32_t pos  = cosmetic_equipped_pos(&w->save, (CosSlot)s);
+            snprintf(buf, sizeof buf, "%s %u/%u", COS_SLOT_LABELS[s], pos, have);
+            push_text(&batch_world, as, buf, r.x + r.w * 0.5f, r.y + 3.0f * uis, 8.5f * uis, 0,
+                      0.82f, 0.80f, 0.92f, 0.90f, false);
+            push_text(&batch_world, as, COS_DEFS[w->save.equipped[s]].label,
+                      r.x + r.w * 0.5f, r.y + 15.0f * uis, 12.5f * uis, 0,
+                      1.0f, 0.98f, 0.92f, 0.98f, false);
+        }
+      }
+        if (!w->tut_open && !w->shop_open) {
+            Rect hb = ui->btn_help;
+            if (w->pressed_btn == 25) hb.y += 1.5f * uis;
+            push_text(&batch_world, as, "?", hb.x + hb.w * 0.5f, hb.y + 9.0f * uis, 24.0f * uis, 0, 0.99f, 0.78f, 0.30f, 1.0f, false);
+            Rect sb3 = ui->btn_shop;
+            if (w->pressed_btn == 26) sb3.y += 1.5f * uis;
+            push_text(&batch_world, as, "SHOP", sb3.x + sb3.w * 0.5f + 10.0f * uis, sb3.y + 14.0f * uis, 15.0f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+        } else if (w->tut_open) {
+            Rect tc = ui->tut_card;
+            push_text(&batch_world, as, "HOW TO PLAY", sw * 0.5f, tc.y + 16.0f * uis, 24.0f * uis, 0, 1.0f, 0.99f, 0.95f, 1.0f, true);
+            const char *tut_lines[5] = {
+                "Drag to steer Mochi",
+                "Bounce! Don't fall.",
+                "Springs launch you high",
+                "Stars +50 points",
+                "Fragile breaks fast!",
+            };
+            for (int k = 0; k < 5; k++) {
+                float ry = tc.y + (86.0f + 44.0f * (float)k) * uis;
+                push_text(&batch_world, as, tut_lines[k], tc.x + 132.0f * uis, ry - 7.0f * uis,
+                          13.5f * uis, -1, 0.95f, 0.94f, 0.98f, 0.98f, false);
+            }
+            push_text(&batch_world, as, "3 lives - climb as high as you can!", sw * 0.5f, tc.y + 288.0f * uis,
+                      12.5f * uis, 0, 0.82f, 0.80f, 0.92f, 0.95f, false);
+            float tb_dy = (w->pressed_btn == 24) ? 3.5f * uis : 0.0f;
+            push_text(&batch_world, as, save_tutorial_done(&w->save) ? "GOT IT!" : "PLAY!",
+                      sw * 0.5f, ui->btn_tut.y + 13.0f * uis + tb_dy, 20.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        }
+        if (w->shop_open) {
+            Rect sc3 = ui->shop_card;
+            push_text(&batch_world, as, "SHOP", sw * 0.5f, sc3.y + 14.0f * uis, 24.0f * uis, 0, 1.0f, 0.99f, 0.95f, 1.0f, true);
+            snprintf(buf, sizeof buf, "COINS: %u", w->save.coins);
+            push_text(&batch_world, as, buf, sw * 0.5f, sc3.y + 48.0f * uis, 15.0f * uis, 0, 1.0f, 0.84f, 0.30f, 1.0f, false);
+            static const char *const tint_names[4] = { "CREAM", "ROSE", "MINT", "LILAC" };
+            for (int t = 0; t < 4; t++) {
+                Rect r = ui->shop_tint[t];
+                bool owned = (w->save.tint_owned & (1u << t)) != 0u;
+                push_text(&batch_world, as, tint_names[t], r.x + r.w * 0.5f, r.y + 33.0f * uis, 10.5f * uis, 0,
+                          0.85f, 0.83f, 0.95f, 0.95f, false);
+                if (!owned) {
+                    snprintf(buf, sizeof buf, "%u", SHOP_TINT_PRICE);
+                    push_text(&batch_world, as, buf, r.x + r.w * 0.5f, r.y + 8.0f * uis, 10.5f * uis, 0, 1.0f, 0.84f, 0.30f, 0.95f, false);
+                }
+            }
+            for (int b = 0; b < 3; b++) {
+                Rect r = ui->shop_buy[b];
+                int32_t it = shop_featured_item(&w->save, b);
+                if (it > 0) {
+                    push_text(&batch_world, as, COS_DEFS[it].label, r.x + r.w * 0.5f, r.y + 7.0f * uis, 15.0f * uis, 0, 1.0f, 0.98f, 0.92f, 0.98f, false);
+                    snprintf(buf, sizeof buf, "BUY %u", SHOP_COS_PRICE(it));
+                    push_text(&batch_world, as, buf, r.x + r.w * 0.5f, r.y + 27.0f * uis, 11.0f * uis, 0, 1.0f, 0.84f, 0.30f, 0.95f, false);
+                } else {
+                    push_text(&batch_world, as, "ALL OWNED!", r.x + r.w * 0.5f, r.y + 14.0f * uis, 14.0f * uis, 0, 0.75f, 0.73f, 0.88f, 0.9f, false);
+                }
+            }
+            float sh_dy2 = (w->pressed_btn == 27) ? 3.5f * uis : 0.0f;
+            push_text(&batch_world, as, "CLOSE", sw * 0.5f, ui->shop_close.y + 14.0f * uis + sh_dy2, 19.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        }
+#ifdef MUGFX_DIAGNOSTICS
+        if (!w->tut_open && !w->shop_open) {
+        push_text(&batch_world, as, "DEBUG BUILD", 74.0f * uis + 59.0f * uis, ui->safe_top + 70.0f * uis, 11.5f * uis, 0, 1.0f, 0.86f, 0.44f, 0.95f, false);
+        push_sdf_box(&batch_world, (Rect){ 74.0f * uis, ui->safe_top + 64.0f * uis, 118.0f * uis, 24.0f * uis },
+                     11.0f * uis, 1.2f * uis, 0.15f, 0.11f, 0.22f, 0.72f, 0.99f, 0.78f, 0.30f);
+        }
+#endif
+    } else if (w->mode == MODE_PAUSED) {
+        push_text(&batch_world, as, "PAUSED", sw * 0.5f, sh * 0.275f, 36.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
+        push_text(&batch_world, as, "RESUME", sw * 0.5f, ui->btn_resume.y + 15.0f * uis, 21.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        push_text(&batch_world, as, "RESTART", sw * 0.5f, ui->btn_restart.y + 16.0f * uis, 19.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+        push_text(&batch_world, as, save_muted(&w->save) ? "SOUND: OFF" : "SOUND: ON",
+                  sw * 0.5f, ui->btn_sound_modal.y + 16.0f * uis, 19.0f * uis, 0, 0.90f, 0.89f, 0.96f, 0.90f, false);
+        push_text(&batch_world, as, save_wrap(&w->save) ? "EDGE WRAP: ON" : "EDGE WRAP: OFF",
+                  sw * 0.5f, ui->btn_wrap_modal.y + 16.0f * uis, 19.0f * uis, 0, 0.90f, 0.89f, 0.96f, 0.90f, false);
+        push_text(&batch_world, as, "MENU", sw * 0.5f, ui->btn_menu.y + 16.0f * uis, 19.0f * uis, 0, 0.92f, 0.90f, 0.95f, 1.0f, false);
+    } else if (w->mode == MODE_GAMEOVER) {
+        push_text(&batch_world, as, "GAME OVER", sw * 0.5f, sh * 0.195f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
+        if (w->is_new_best) push_text(&batch_world, as, "NEW HIGH SCORE", sw * 0.5f, sh * 0.260f, 13.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        snprintf(buf, sizeof buf, "%d", (int32_t)floorf(w->display_score + 0.5f));
+        push_text(&batch_world, as, buf, sw * 0.5f, sh * 0.31f, 62.0f * uis, 0, 0.99f, 0.78f, 0.32f, 1.0f, true);
+        if (w->unlock_note[0] != '\0') {
+            push_text(&batch_world, as, w->unlock_note, sw * 0.5f, sh * 0.392f, 13.5f * uis, 0, 1.0f, 0.86f, 0.42f, 1.0f, false);
+        }
+        push_text(&batch_world, as, "PLAY AGAIN", ui->btn_replay.x + ui->btn_replay.w * 0.5f, ui->btn_replay.y + 18.0f * uis, 20.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        push_text(&batch_world, as, "MENU", ui->btn_menu_go.x + ui->btn_menu_go.w * 0.5f, ui->btn_menu_go.y + 18.0f * uis, 20.0f * uis, 0, 0.92f, 0.90f, 0.95f, 1.0f, false);
+
+        if (w->save.count > 0u) {
+            float hs_y = sh * 0.55f, hs_x = (sw - 266.0f * uis) * 0.5f;
+            push_text(&batch_world, as, "TOP SCORES", sw * 0.5f, hs_y + 11.0f * uis, 12.0f * uis, 0, 0.76f, 0.74f, 0.86f, 0.85f, false);
+            bool hl_done = false;
+            for (uint32_t i = 0; i < w->save.count; i++) {
+                bool hl = (!hl_done && w->save.scores[i].score == w->score && w->score > 0);
+                if (hl) hl_done = true;
+                float ry = hs_y + (34.0f + 23.0f * (float)i) * uis;
+                float cr = hl ? 0.99f : 0.94f, cg = hl ? 0.78f : 0.93f, cb = hl ? 0.32f : 0.97f;
+                snprintf(buf, sizeof buf, "%u.", i + 1u);
+                push_text(&batch_world, as, buf, hs_x + 20.0f * uis, ry, 14.0f * uis, -1, cr, cg, cb, hl ? 1.0f : 0.70f, false);
+                snprintf(buf, sizeof buf, "%d", w->save.scores[i].score);
+                push_text(&batch_world, as, buf, hs_x + 48.0f * uis, ry, 15.0f * uis, -1, cr, cg, cb, 0.96f, false);
+                snprintf(buf, sizeof buf, "%dm", w->save.scores[i].alt_m);
+                push_text(&batch_world, as, buf, hs_x + 246.0f * uis, ry, 13.0f * uis, 1, cr, cg, cb, 0.75f, false);
+            }
+        }
+    }
+
+    uint32_t ui_text_count = (batch_world.count / 4u) - ui_text_start;
+
+    Range ubo_rng  = RANGE_AT(res->frame_bufs[slot], 0, ubo_sz);
+    Range sp_vtx   = RANGE_AT(res->frame_bufs[slot], sp_off, MU_MAX(batch_world.count, 1u) * sizeof(SpriteVert));
+    Range bl_vtx   = RANGE_AT(res->frame_bufs[slot], bl_off, MU_MAX(bv_cnt, 1u) * sizeof(BlobVert));
+    Range qidx_rng = RANGE(res->quad_idx_buf, MAX_QUAD_INDICES * sizeof(uint16_t));
+
+    BouncePush base_push = {
+        .view = { (float)disp_w, (float)disp_h, w->scale, w->logical_h },
+        .cam  = { 0.0f, rcam_y, w->shake_x, w->shake_y },
+    };
+
+    uint32_t bw = MU_MAX(disp_w >> 2, 1u);
+    uint32_t bh = MU_MAX(disp_h >> 2, 1u);
+
+    fg_begin(app->fg);
+    FgImage  fg_scene = fg_rt(app->fg, disp_w, disp_h, FMT_RGBA8_UNORM);
+    FgImage  fg_bloom = fg_rt(app->fg, bw, bh, FMT_RGBA8_UNORM);
+    FgImage  fg_paper = fg_import(app->fg, as->paper_img);
+    FgImage  fg_atlas = fg_import(app->fg, as->atlas_img);
+    FgImage  fg_font  = fg_import(app->fg, as->font_img);
+    FgImage  fg_swap  = fg_swapchain(app->fg, frame_image(g));
+    FgBuffer fg_fbuf  = fg_buf(app->fg, res->frame_bufs[slot]);
+    FgBuffer fg_qidx  = fg_buf(app->fg, res->quad_idx_buf);
+
+    FG_PASS(app->fg, p, .name = "scene", .pipe = res->pipe_sky,
+            .colors  = { rt_clear(fg_scene, 0, 0, 0, 1) },
+            .images  = { tex(fg_paper), tex(fg_atlas) },
+            .buffers = { ubo_stages(fg_fbuf, STAGE_FRAGMENT),
+                         { .buffer = fg_fbuf, .access = FG_READ_VERTEX, .stages = STAGE_VERTEX_INPUT },
+                         { .buffer = fg_qidx, .access = FG_READ_INDEX,  .stages = STAGE_VERTEX_INPUT } }) {
+        bind_uniform_buffer(p, ubo_rng);
+        fg_bind_sampler_at(p, 0, res->samp_lin);
+        fg_bind_sampler_at(p, 1, res->samp_rep);
+        fg_bind_tex_at(app->fg, p, 0, fg_paper);
+        draw_push(p, base_push, 3, 1);
+
+        if (world_pre_count > 0u || world_add_count > 0u || hero_back_count > 0u || face_count > 0u) {
+            bind_index_buffer(p, qidx_rng, INDEX_U16);
+            fg_bind_tex_at(app->fg, p, 7, fg_atlas);
+        }
+        if (world_pre_count > 0u) {
+            bind_pipe(p, res->pipe_sprite);
+            bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
+            draw_indexed(p, BYTE_SPAN(base_push), world_pre_count * 6u, 1u, world_pre_start * 6u, 0);
+        }
+        if (world_add_count > 0u) {
+            bind_pipe(p, res->pipe_sprite_add);
+            bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
+            draw_indexed(p, BYTE_SPAN(base_push), world_add_count * 6u, 1u, world_add_start * 6u, 0);
+        }
+        if (hero_back_count > 0u) {
+            bind_pipe(p, res->pipe_sprite);
+            bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
+            draw_indexed(p, BYTE_SPAN(base_push), hero_back_count * 6u, 1u, hero_back_start * 6u, 0);
+        }
+        if (bv_cnt > 0u) {
+            bind_pipe(p, res->pipe_blob);
+            bind_vertex_buffers(p, bl_vtx, RANGE_NIL);
+            draw_push(p, base_push, bv_cnt, 1);
+        }
+        if (face_count > 0u) {
+            bind_pipe(p, res->pipe_sprite);
+            bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
+            draw_indexed(p, BYTE_SPAN(base_push), face_count * 6u, 1u, face_start * 6u, 0);
+        }
+    }
+
+    BouncePush bp = base_push;
+    bp.extra[0] = w->bloom_boost;
+    bp.extra[1] = 1.0f / (float)disp_w;
+    bp.extra[2] = 1.0f / (float)disp_h;
+    FG_PASS(app->fg, p, .name = "bloom_pre", .pipe = res->pipe_bloom_pre,
+            .colors  = { rt_clear(fg_bloom, 0, 0, 0, 1) },
+            .images  = { tex(fg_scene) },
+            .buffers = { ubo_stages(fg_fbuf, STAGE_FRAGMENT) }) {
+        bind_uniform_buffer(p, ubo_rng);
+        fg_bind_sampler_at(p, 0, res->samp_lin);
+        fg_bind_tex_at(app->fg, p, 0, fg_scene);
+        draw_push(p, bp, 3, 1);
+    }
+
+    Format ffmt = frame_format(g);
+    BouncePush cp = base_push;
+    cp.extra[0] = 0.12f + 0.13f * w->bloom_boost;
+    cp.extra[1] = 1.3f / (float)bw;
+    cp.extra[2] = 1.3f / (float)bh;
+    cp.u2       = (uint32_t)tf;
+    cp.u3       = (ffmt == FMT_RGBA8_SRGB || ffmt == FMT_BGRA8_SRGB) ? 1u : 0u;
+
+    FG_PASS(app->fg, p, .name = "composite", .pipe = res->pipe_comp,
+            .colors  = { rt_write(fg_swap) },
+            .images  = { tex(fg_scene), tex(fg_bloom), tex(fg_atlas), tex(fg_font) },
+            .buffers = { ubo_stages(fg_fbuf, STAGE_FRAGMENT),
+                         { .buffer = fg_fbuf, .access = FG_READ_VERTEX, .stages = STAGE_VERTEX_INPUT },
+                         { .buffer = fg_qidx, .access = FG_READ_INDEX,  .stages = STAGE_VERTEX_INPUT } }) {
+        bind_uniform_buffer(p, ubo_rng);
+        fg_bind_sampler_at(p, 0, res->samp_lin);
+        fg_bind_tex_at(app->fg, p, 0, fg_scene);
+        fg_bind_tex_at(app->fg, p, 1, fg_bloom);
+        draw_push(p, cp, 3, 1);
+
+        if (ui_atlas_count > 0u || ui_text_count > 0u) {
+            BouncePush up = base_push;
+            up.u0 = 1u;
+            up.u2 = (uint32_t)tf;
+            bind_pipe(p, res->pipe_ui);
+            bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
+            bind_index_buffer(p, qidx_rng, INDEX_U16);
+            if (ui_atlas_count > 0u) {
+                fg_bind_tex_at(app->fg, p, 7, fg_atlas);
+                draw_indexed(p, BYTE_SPAN(up), ui_atlas_count * 6u, 1u, ui_atlas_start * 6u, 0);
+            }
+            if (ui_text_count > 0u) {
+                fg_bind_tex_at(app->fg, p, 7, fg_font);
+                draw_indexed(p, BYTE_SPAN(up), ui_text_count * 6u, 1u, ui_text_start * 6u, 0);
+            }
+        }
+    }
+
+    if (MU_UNLIKELY(!fg_execute(app->fg, NULL))) {
+        LOGE(TAG, "fg_execute failed: %s", gpu_error(g));
+    }
+}
+
+/* ============================================================
+ * ANDROID ENTRYPOINT
+ * ============================================================ */
+
+void android_main(struct android_app *native) {
+    AndroidApp app = {0};
+    GpuDesc desc = {
+        .name = "bounceup",
+        .vsync = true,
+        .enable_async_frames = true,
+        .handle_surface_pre_rotation = true,
+        .size_of_cpu_pool       = 4u << 20,
+        .size_of_gpu_pool       = 16u << 20,
+        .size_of_transient_pool = 8u << 20,
+        .size_of_staging_pool   = 8u << 20,
+#ifdef ENABLE_VALIDATION
+        .enable_validation = true,
+#endif
+    };
+    if (!app_start_desc(&app, native, &desc)) return;
+
+    char cache_path[512];
+    bool has_cache = app_data_path(native, "bounceup_pipe.bin", cache_path, sizeof cache_path);
+    if (has_cache) (void)mugfx_cache_file_load(app.gpu, cache_path, 2u);
+
+    static GameWorld world; /* static: avoids blowing Android NativeActivity thread stack */
+    static GpuRes res;
+    memset(&world, 0, sizeof world);
+    init_gpu_res(&app, &res);
+    if (!res.ready) { app_quit(&app); return; }
+
+    const double inv_freq = 1.0 / mu_time_freq();
+    mu_pcg32_init(&world.rng, mu_time_now(), 0xB0DCAFE1u);
+    save_load(native, &world.save);
+
+    AudioSys audio;
+    audio_init(&audio);
+    atomic_store_explicit(&audio.muted, save_muted(&world.save), memory_order_relaxed);
+
+    GpuInfo info = gpu_info(app.gpu);
+    uint32_t disp_w = 0u, disp_h = 0u;
+    display_extent(app.gpu, info, &disp_w, &disp_h, NULL);
+    world.scale     = (float)disp_w / LOGICAL_W;
+    world.logical_h = (float)disp_h / world.scale;
+    world_reset(&world, false);
+    world.tut_open = !save_tutorial_done(&world.save);
+
+    uint64_t last_t = mu_time_now();
+    bool was_paused = false;
+
+    while (app_poll(&app)) {
+        if (app.paused || !app.focused) {
+            if (!was_paused) {
+                audio_pause(&audio);
+                if (world.mode == MODE_PLAYING) world.mode = MODE_PAUSED;
+                was_paused = true;
+            }
+        } else if (was_paused) {
+            audio_resume(&audio);
+            was_paused = false;
+            last_t = mu_time_now();
+        }
+
+        if (!app_begin(&app)) { last_t = mu_time_now(); continue; }
+
+        info = gpu_info(app.gpu);
+        SurfaceTransform tf = TRANSFORM_IDENTITY;
+        display_extent(app.gpu, info, &disp_w, &disp_h, &tf);
+        world.scale     = (float)disp_w / LOGICAL_W;
+        world.logical_h = (float)disp_h / world.scale;
+
+        UiLayout ui = compute_ui_layout(disp_w, disp_h);
+        handle_input(&app, &world, &audio, &ui);
+
+        uint64_t cur_t = mu_time_now();
+        float dt = (float)((double)(cur_t - last_t) * inv_freq);
+        last_t = cur_t;
+        if (dt < 0.0f) dt = 0.0f;
+#ifdef MUGFX_DIAGNOSTICS
+        if (dt > 0.0005f) {
+            float inst_fps = 1.0f / dt;
+            world.dbg_fps = (world.dbg_fps <= 1.0f) ? inst_fps : lerpf(world.dbg_fps, inst_fps, 0.08f);
+        }
+        {
+            FrameStats fs = frame_stats(app.gpu);
+            world.dbg_dt_valid   = fs.display_timing_valid;
+            world.dbg_refresh_hz = fs.refresh_hz;
+            world.dbg_margin_ms  = fs.present_margin_ms;
+            world.dbg_misses     = fs.present_misses;
+            world.dbg_rot_deg    = (uint32_t)tf * 90u;
+        }
+#endif
+
+        step_world(&world, &audio, native, dt);
+        draw_frame(&app, &res, &world, &ui);
+        app_end(&app);
+    }
+
+    audio_quit(&audio);
+    if (app.gpu) {
+        gpu_wait_idle(app.gpu);
+        if (has_cache) (void)mugfx_cache_file_save(app.gpu, cache_path, 2u);
+        if (HANDLE_VALID(res.pipe_comp)) pipe_destroy(app.gpu, res.pipe_comp);
+        if (HANDLE_VALID(res.pipe_ui))   pipe_destroy(app.gpu, res.pipe_ui);
+        pipe_destroy(app.gpu, res.pipe_sky);
+        pipe_destroy(app.gpu, res.pipe_sprite);
+        pipe_destroy(app.gpu, res.pipe_sprite_add);
+        pipe_destroy(app.gpu, res.pipe_blob);
+        pipe_destroy(app.gpu, res.pipe_bloom_pre);
+        sampler_destroy(app.gpu, res.samp_lin);
+        sampler_destroy(app.gpu, res.samp_rep);
+        for (uint32_t i = 0; i < 3u; i++) buffer_destroy(app.gpu, res.frame_bufs[i]);
+        buffer_destroy(app.gpu, res.quad_idx_buf);
+        image_destroy(app.gpu, res.assets.atlas_img);
+        image_destroy(app.gpu, res.assets.paper_img);
+        image_destroy(app.gpu, res.assets.font_img);
+    }
+    app_quit(&app);
+}
