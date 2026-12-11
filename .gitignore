@@ -1,0 +1,11 @@
+build/
+*.apk
+*.apk.idsig
+__pycache__/
+*.pyc
+art/atlas.png
+art/atlas.txt
+art/font.png
+art/font.txt
+art/paper.png
+src/generated_content.h
