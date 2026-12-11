@@ -100,31 +100,46 @@ def build_extra_platforms(svg_to_pil):
     sprites["plat_rainbow"] = make_plat("rbW", "#FF9EBA", "#FFE47A", "#8CE8FF", "#B59EFF", "#7E6CE0",
         '<path d="M22 12 Q84 8 146 12" fill="none" stroke="#FFFFFF" stroke-width="3" opacity="0.8"/>')
 
+    # Empty cage; the colored songbird is drawn behind the bars at runtime so
+    # every bird color has a matching cage preview without extra cage art.
     sprites["bird_cage"] = (
         svg_to_pil(
             f"""<path d="M28 4 L28 11" stroke="{INK}" stroke-width="2.6" stroke-linecap="round"/>
-            <path d="M12 28 C12 14, 44 14, 44 28 L44 50 L12 50 Z" fill="#D9F4FF" fill-opacity="0.35" stroke="#D9A145" stroke-width="2.8" stroke-linejoin="round"/>
+            <path d="M12 28 C12 14, 44 14, 44 28 L44 50 L12 50 Z" fill="#D9F4FF" fill-opacity="0.12" stroke="#D9A145" stroke-width="2.8" stroke-linejoin="round"/>
             <line x1="21" y1="18" x2="21" y2="50" stroke="#D9A145" stroke-width="2"/>
             <line x1="35" y1="18" x2="35" y2="50" stroke="#D9A145" stroke-width="2"/>
-            <circle cx="28" cy="37" r="8" fill="#70D6FF" stroke="{INK}" stroke-width="2"/>
-            <polygon points="35,36 41,38 35,40" fill="#FFB703" stroke="{INK}" stroke-width="1.4"/>
-            <circle cx="31" cy="35" r="1.6" fill="{INK}"/>
+            <line x1="18" y1="46" x2="38" y2="46" stroke="#B57B2B" stroke-width="2.2" stroke-linecap="round"/>
             <rect x="10" y="48" width="36" height="6" rx="3" fill="#B57B2B" stroke="{INK}" stroke-width="2.2"/>""",
             56, 58,
         ),
         0.5, 0.5,
     )
-    sprites["songbird"] = (
-        svg_to_pil(
-            f"""<ellipse cx="24" cy="24" rx="12" ry="10" fill="#70D6FF" stroke="{INK}" stroke-width="2.4"/>
-            <path d="M14 20 C6 10, 18 8, 22 18" fill="#A6E8FF" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
-            <polygon points="35,22 43,24 35,27" fill="#FFB703" stroke="{INK}" stroke-width="1.8"/>
-            <circle cx="30" cy="21" r="2" fill="{INK}"/>
-            <path d="M12 26 L4 22 L8 30 Z" fill="#4BAEE0" stroke="{INK}" stroke-width="1.8"/>""",
-            48, 44,
-        ),
-        0.5, 0.5,
-    )
+
+    def make_songbird(body, wing, tail):
+        return (
+            svg_to_pil(
+                f"""<ellipse cx="24" cy="24" rx="12" ry="10" fill="{body}" stroke="{INK}" stroke-width="2.4"/>
+                <path d="M14 20 C6 10, 18 8, 22 18" fill="{wing}" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+                <polygon points="35,22 43,24 35,27" fill="#FFB703" stroke="{INK}" stroke-width="1.8"/>
+                <circle cx="30" cy="21" r="2" fill="{INK}"/>
+                <path d="M12 26 L4 22 L8 30 Z" fill="{tail}" stroke="{INK}" stroke-width="1.8"/>""",
+                48, 44,
+            ),
+            0.5, 0.5,
+        )
+
+    BIRD_PALETTES = {
+        "songbird":          ("#70D6FF", "#A6E8FF", "#4BAEE0"),  # sky
+        "songbird_gold":     ("#FFD166", "#FFE9A8", "#E0A22E"),
+        "songbird_rose":     ("#FF8AB8", "#FFC1D8", "#D85C8A"),
+        "songbird_mint":     ("#7CE8B0", "#B8F5D4", "#3FB87A"),
+        "songbird_violet":   ("#B08CFF", "#D8C2FF", "#7B4CE0"),
+        "songbird_coral":    ("#FF9E7A", "#FFC7B0", "#D86A45"),
+        "songbird_snow":     ("#E8F4FF", "#FFFFFF", "#B8CDE8"),
+        "songbird_midnight": ("#5C6BB5", "#93A4F0", "#384480"),
+    }
+    for name, (body, wing, tail) in BIRD_PALETTES.items():
+        sprites[name] = make_songbird(body, wing, tail)
     sprites["pickup_umbrella"] = (
         svg_to_pil(
             f"""<path d="M8 28 C10 10, 42 10, 44 28 Q35 23 26 28 Q17 23 8 28 Z" fill="#5ED684" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
@@ -154,13 +169,25 @@ def build_extra_platforms(svg_to_pil):
         ),
         0.5, 0.5,
     )
-    sprites["pickup_note"] = (
+    sprites["pickup_note_up"] = (
         svg_to_pil(
-            f"""<path d="M22 36 L22 12 L40 8 L40 32" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M22 14 L40 10" stroke="#FFE066" stroke-width="3.5" stroke-linecap="round"/>
-            <ellipse cx="17" cy="37" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>
-            <ellipse cx="35" cy="33" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>""",
-            52, 52,
+            f"""<path d="M18 38 L18 12 L38 8 L38 34" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M18 14 L38 10" stroke="#FFE066" stroke-width="3.5" stroke-linecap="round"/>
+            <ellipse cx="12" cy="39" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="32" cy="35" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>
+            <path d="M47 34 L47 17 M42 22 L47 17 L52 22" fill="none" stroke="#7CE8B0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>""",
+            60, 60,
+        ),
+        0.5, 0.5,
+    )
+    sprites["pickup_note_down"] = (
+        svg_to_pil(
+            f"""<path d="M18 38 L18 12 L38 8 L38 34" fill="none" stroke="{INK}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M18 14 L38 10" stroke="#FFE066" stroke-width="3.5" stroke-linecap="round"/>
+            <ellipse cx="12" cy="39" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="32" cy="35" rx="7" ry="5" fill="#FFD166" stroke="{INK}" stroke-width="2.4"/>
+            <path d="M47 17 L47 34 M42 29 L47 34 L52 29" fill="none" stroke="#8CC8FF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>""",
+            60, 60,
         ),
         0.5, 0.5,
     )

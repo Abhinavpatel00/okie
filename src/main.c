@@ -1,3 +1,9 @@
+// candy 
+// bubble ,under water 
+// cotton like world with fluffy world 
+
+
+
 /*
  * Bounce Up Mobile — mugfx (vk_mobile + fg_mobile + android_app)
  * Data-Oriented C architecture following mu_lib/AGENTS.md & dod-performance:
@@ -9,7 +15,16 @@
 #include "mu/mu_common.h"
 #include "mu/mu_macros.h"
 #include "mu/mu_math.h"
-#include "mu_atlas.h"
+
+/* Lifetime totals are part of SaveData, so pin the limb count in this TU. */
+#define MU_BIGNUM_LIMBS 32u
+#include "mu/mu_bignum.h"
+
+/* mu_lib's atlas defaults to 256 sprites; this game ships a larger atlas. */
+#define MU_ATLAS_MAX_SPRITES 512u
+#define MU_ATLAS_HASH_CAP    1024u
+#define MU_ATLAS_NAME_ARENA  32768u
+#include "mu/mu_atlas.h"
 #include "mu/mu_pcg.h"
 #include "mu/mu_perf.h"
 
@@ -63,6 +78,7 @@
 #define CAP_FLOATS      24u
 #define CAP_CAGES       8u
 #define CAP_BIRDS       8u
+#define BIRD_COLOR_COUNT 8u
 
 #define MAX_LIVES_BASE  3
 #define MAX_LIVES_CAP   6
@@ -73,7 +89,7 @@
 #define MAX_QUAD_INDICES ((MAX_SPRITE_VERTS / 4u) * 6u)
 #define MAX_BLOB_VERTS   1024u
 
-#define SAVE_MAGIC      0x424F5531u
+#define SAVE_MAGIC      0x424F5532u
 
 /* ============================================================
  * GPU ABI STRUCTS (matches shaders/bounce.slang)
@@ -221,9 +237,17 @@ typedef enum SpriteId {
     SPR_PICKUP_UMBRELLA,
     SPR_UMBRELLA_OPEN,
     SPR_PICKUP_CLOVER,
-    SPR_PICKUP_NOTE,
+    SPR_PICKUP_NOTE_UP,
+    SPR_PICKUP_NOTE_DOWN,
     SPR_BIRD_CAGE,
     SPR_SONGBIRD,
+    SPR_SONGBIRD_GOLD,
+    SPR_SONGBIRD_ROSE,
+    SPR_SONGBIRD_MINT,
+    SPR_SONGBIRD_VIOLET,
+    SPR_SONGBIRD_CORAL,
+    SPR_SONGBIRD_SNOW,
+    SPR_SONGBIRD_MIDNIGHT,
     SPR_HAZARD_SHARD,
     SPR_CHEST,
     SPR_PORTAL,
@@ -643,37 +667,39 @@ typedef struct HighScore {
 #define SAVE_FLAG_TUTORIAL_DONE (1u << 2)
 #define SAVE_FLAG_BTN_CTRL (1u << 3)
 
+typedef struct SaveTotals {
+    mu_bignum score;   /* lifetime journey score */
+    mu_bignum birds;   /* lifetime birds freed */
+    mu_bignum gems;
+    mu_bignum chilis;
+    mu_bignum rescues;
+    mu_bignum runs;
+    mu_bignum bests;
+    mu_bignum coins;   /* lifetime coins earned */
+} SaveTotals;
+
 typedef struct SaveData {
     uint32_t  magic;
     uint32_t  flags;
     uint32_t  count;
     HighScore scores[MAX_HIGHSCORES];
-    /* Appended after v1 (52 bytes) so old saves still load. */
+    SaveTotals totals;
     uint32_t  unlocked;                 /* bit (1u << (CosItem - 1)) */
-    uint8_t   equipped[COS_SLOT_COUNT]; /* CosItem id per slot */
-    uint8_t   pad[2];
-    uint32_t  stat_runs;
-    uint32_t  stat_gems;
-    uint32_t  stat_chilis;
-    uint32_t  stat_rescues;
-    uint32_t  stat_bests;
-    /* Appended shop fields (old saves load as zero). */
     uint32_t  coins;
+    uint8_t   equipped[COS_SLOT_COUNT]; /* CosItem id per slot */
     uint8_t   tint_owned;               /* bit per MochiTint (legacy) */
     uint8_t   mochi_tint;               /* equipped MochiTint (legacy) */
     uint8_t   char_owned;               /* bit per CharId */
     uint8_t   char_eq;                  /* equipped CharId */
     uint8_t   max_lives_up;             /* 0..3 -> max lives = 3..6 */
-    uint8_t  btn_opacity;              /* 20..90% (0 defaults to 50) */
-    uint8_t  pad3[2];
-    uint64_t char_owned_mask;          /* 52 bits for 52 characters */
-    uint32_t cos_owned_bits[4];        /* 128 bits for 104 cosmetics */
-    uint8_t  gen_equipped[COS_SLOT_COUNT]; /* 0 = none, 1..104 = cos_idx + 1 */
-    uint32_t stat_birds_rescued;
+    uint8_t   btn_opacity;              /* 20..90% (0 defaults to 50) */
+    uint8_t   pad[6];
+    uint64_t  char_owned_mask;          /* 52 bits for 52 characters */
+    uint32_t  cos_owned_bits[4];        /* 128 bits for 104 cosmetics */
+    uint8_t   gen_equipped[COS_SLOT_COUNT]; /* 0 = none, 1..104 = cos_idx + 1 */
 } SaveData;
 
-#define SAVE_V1_BYTES 52u
-MU_STATIC_ASSERT(sizeof(SaveData) == 128u, "SaveData ABI layout changed");
+MU_STATIC_ASSERT(sizeof(SaveData) <= 4096u, "SaveData unexpectedly large");
 
 typedef struct BirdTable {
     MU_ALIGN(16) float x[CAP_BIRDS];
@@ -681,8 +707,20 @@ typedef struct BirdTable {
     MU_ALIGN(16) float vx[CAP_BIRDS];
     MU_ALIGN(16) float vy[CAP_BIRDS];
     MU_ALIGN(16) float life[CAP_BIRDS];
+    uint8_t            variant[CAP_BIRDS];
     uint32_t           count;
 } BirdTable;
+
+/* Stable color per cage position: the preview seen in the cage is the bird
+   that flies out when it is freed. */
+static uint8_t bird_variant_for(float x, float y) {
+    uint32_t h = (uint32_t)(int32_t)(x * 37.0f) * 0x9E3779B1u;
+    h ^= (uint32_t)(int32_t)(y * 17.0f) * 0x85EBCA77u;
+    h ^= h >> 15;
+    h *= 0xC2B2AE3Du;
+    h ^= h >> 13;
+    return (uint8_t)(h % BIRD_COLOR_COUNT);
+}
 
 typedef struct Rect {
     float x, y, w, h;
@@ -740,7 +778,7 @@ typedef struct GameWorld {
     int32_t  umbrella_cd;
     float    clover_t;
     int32_t  clover_cd;
-    int32_t  note_streak;
+    uint8_t  note_step;      /* 0..5 pentatonic pitch */
     uint8_t  shop_tab;   /* 0=CHARS, 1=HEAD, 2=FACE, 3=NECK, 4=BACK, 5=UPGRADES */
     uint8_t  shop_page;
     float    shield_t;
@@ -816,7 +854,8 @@ typedef struct GameWorld {
     PowerupTable cages;
     PowerupTable umbrellas;
     PowerupTable clovers;
-    PowerupTable notes;
+    PowerupTable notes_up;
+    PowerupTable notes_down;
     BirdTable    birds;
 
     PuffTable    puffs;
@@ -903,6 +942,17 @@ MU_INLINE PickupCols cols_power(PowerupTable *p) { return (PickupCols){ p->x, p-
                    (tbl)->life, (tbl)->inv_max_life, (tbl)->size, (tbl)->gravity,      \
                    (tbl)->r, (tbl)->g, (tbl)->b, (tbl)->a, (tbl)->variant, &(tbl)->count, (cap_val) }
 
+static void save_sanitize_totals(SaveTotals *t) {
+    mu_bignum_sanitize(&t->score);
+    mu_bignum_sanitize(&t->birds);
+    mu_bignum_sanitize(&t->gems);
+    mu_bignum_sanitize(&t->chilis);
+    mu_bignum_sanitize(&t->rescues);
+    mu_bignum_sanitize(&t->runs);
+    mu_bignum_sanitize(&t->bests);
+    mu_bignum_sanitize(&t->coins);
+}
+
 static void save_load(struct android_app *native, SaveData *sd) {
     memset(sd, 0, sizeof *sd);
     sd->magic = SAVE_MAGIC;
@@ -913,20 +963,19 @@ static void save_load(struct android_app *native, SaveData *sd) {
     SaveData tmp;
     memset(&tmp, 0, sizeof tmp);
     size_t got = fread(&tmp, 1, sizeof tmp, f);
-    /* Accept v1 (52-byte) saves: the appended cosmetic fields stay zeroed. */
-    if (got >= 12u && tmp.magic == SAVE_MAGIC && tmp.count <= MAX_HIGHSCORES &&
-        got >= 12u + (size_t)tmp.count * sizeof(HighScore)) {
-        if (got < SAVE_V1_BYTES) got = SAVE_V1_BYTES;
+    /* Requires the current layout; SAVE_MAGIC also invalidates old saves. */
+    if (got == sizeof tmp && tmp.magic == SAVE_MAGIC && tmp.count <= MAX_HIGHSCORES) {
         *sd = tmp;
     }
     fclose(f);
+    save_sanitize_totals(&sd->totals);
 
     for (uint32_t s = 0; s < COS_SLOT_COUNT; s++) {
         uint8_t it = sd->equipped[s];
         if (it >= COS_ITEM_COUNT || COS_DEFS[it].slot != (CosSlot)s) sd->equipped[s] = COS_NONE;
     }
     /* Veteran saves (pre-tutorial installs) skip the first-run tutorial. */
-    if (!save_tutorial_done(sd) && (sd->count > 0u || sd->stat_runs > 0u)) {
+    if (!save_tutorial_done(sd) && (sd->count > 0u || !mu_bignum_is_zero(&sd->totals.runs))) {
         sd->flags |= SAVE_FLAG_TUTORIAL_DONE;
     }
     sd->tint_owned |= 1u; /* cream tint (0) is always owned */
@@ -997,15 +1046,26 @@ MU_INLINE bool cosmetic_is_unlocked(const SaveData *sd, CosItem it) {
 #endif
 }
 
+static int32_t bignum_i32_sat(const mu_bignum *a) {
+    uint64_t v = 0u;
+    if (!mu_bignum_to_u64(a, &v) || v > (uint64_t)INT32_MAX) return INT32_MAX;
+    return (int32_t)v;
+}
+
+static int32_t bignum_i32_plus_run(const mu_bignum *a, int32_t run) {
+    int64_t v = (int64_t)bignum_i32_sat(a) + (int64_t)MU_MAX(run, 0);
+    return v > INT32_MAX ? INT32_MAX : (int32_t)v;
+}
+
 static int32_t cosmetic_stat_now(const GameWorld *w, CosStat st) {
     switch (st) {
         case COS_STAT_ALT_RUN:      return (int32_t)(w->max_height / 10.0f);
-        case COS_STAT_GEMS_TOTAL:   return (int32_t)w->save.stat_gems + w->run_gems;
-        case COS_STAT_CHILIS_TOTAL: return (int32_t)w->save.stat_chilis + w->run_chilis;
-        case COS_STAT_RUNS:         return (int32_t)w->save.stat_runs;
-        case COS_STAT_RESCUES:      return (int32_t)w->save.stat_rescues + w->run_rescues;
+        case COS_STAT_GEMS_TOTAL:   return bignum_i32_plus_run(&w->save.totals.gems, w->run_gems);
+        case COS_STAT_CHILIS_TOTAL: return bignum_i32_plus_run(&w->save.totals.chilis, w->run_chilis);
+        case COS_STAT_RUNS:         return bignum_i32_sat(&w->save.totals.runs);
+        case COS_STAT_RESCUES:      return bignum_i32_plus_run(&w->save.totals.rescues, w->run_rescues);
         case COS_STAT_GEMS_RUN:     return w->run_gems;
-        case COS_STAT_BESTS:        return (int32_t)w->save.stat_bests;
+        case COS_STAT_BESTS:        return bignum_i32_sat(&w->save.totals.bests);
         default:                    return 0;
     }
 }
@@ -1033,11 +1093,13 @@ static uint32_t cosmetic_check_unlocks(GameWorld *w, struct android_app *native)
 }
 
 static void cosmetic_commit_run(GameWorld *w, struct android_app *native) {
-    if (w->is_new_best) w->save.stat_bests++;
-    w->save.stat_runs++;
-    w->save.stat_gems   += (uint32_t)MU_MAX(w->run_gems, 0);
-    w->save.stat_chilis += (uint32_t)MU_MAX(w->run_chilis, 0);
-    w->save.stat_rescues += (uint32_t)MU_MAX(w->run_rescues, 0);
+    if (w->is_new_best) (void)mu_bignum_add_u64(&w->save.totals.bests, 1u);
+    (void)mu_bignum_add_u64(&w->save.totals.runs, 1u);
+    (void)mu_bignum_add_u64(&w->save.totals.gems, (uint64_t)MU_MAX(w->run_gems, 0));
+    (void)mu_bignum_add_u64(&w->save.totals.chilis, (uint64_t)MU_MAX(w->run_chilis, 0));
+    (void)mu_bignum_add_u64(&w->save.totals.rescues, (uint64_t)MU_MAX(w->run_rescues, 0));
+    (void)mu_bignum_add_u64(&w->save.totals.coins, (uint64_t)MU_MAX(w->run_coins, 0));
+    (void)mu_bignum_add_u64(&w->save.totals.score, (uint64_t)MU_MAX(w->score, 0));
     w->save.coins += (uint32_t)MU_MAX(w->run_coins, 0);
     w->run_coins = 0;
     w->run_gems = 0; w->run_chilis = 0; w->run_rescues = 0;
@@ -1200,9 +1262,17 @@ static bool load_assets(AndroidApp *app, Assets *as) {
         [SPR_PICKUP_UMBRELLA]  = "pickup_umbrella",
         [SPR_UMBRELLA_OPEN]    = "umbrella_open",
         [SPR_PICKUP_CLOVER]    = "pickup_clover",
-        [SPR_PICKUP_NOTE]      = "pickup_note",
+        [SPR_PICKUP_NOTE_UP]   = "pickup_note_up",
+        [SPR_PICKUP_NOTE_DOWN] = "pickup_note_down",
         [SPR_BIRD_CAGE]        = "bird_cage",
         [SPR_SONGBIRD]         = "songbird",
+        [SPR_SONGBIRD_GOLD]    = "songbird_gold",
+        [SPR_SONGBIRD_ROSE]    = "songbird_rose",
+        [SPR_SONGBIRD_MINT]    = "songbird_mint",
+        [SPR_SONGBIRD_VIOLET]  = "songbird_violet",
+        [SPR_SONGBIRD_CORAL]   = "songbird_coral",
+        [SPR_SONGBIRD_SNOW]    = "songbird_snow",
+        [SPR_SONGBIRD_MIDNIGHT] = "songbird_midnight",
         [SPR_HAZARD_SHARD]     = "hazard_shard",
         [SPR_CHEST]            = "treasure_chest",
         [SPR_PORTAL]           = "portal_disc",
@@ -1638,9 +1708,9 @@ static void spawn_next_platform(GameWorld *w) {
         pickup_push(cols_power(&w->clovers), w, w->safe_x, w->next_plat_y - 34.0f);
         w->clover_cd = 24;
         placed_pickup = true;
-    } else if (!is_spring && height > 5500.0f && w->angry_cd == 0 && rng_f(w) < 0.036f) {
+    } else if (!is_spring && height > 5500.0f && w->angry_cd == 0 && rng_f(w) < 0.022f) {
         pickup_push(cols_power(&w->chilis), w, w->safe_x, w->next_plat_y - 34.0f);
-        w->angry_cd = 22;
+        w->angry_cd = 34;
         placed_pickup = true;
     } else if (!is_spring && height > 4000.0f && w->giant_cd == 0 && rng_f(w) < 0.035f) {
         pickup_push(cols_power(&w->giants), w, w->safe_x, w->next_plat_y - 34.0f);
@@ -1660,8 +1730,9 @@ static void spawn_next_platform(GameWorld *w) {
         pickup_push(cols_power(&w->moons), w, w->safe_x, w->next_plat_y - 34.0f);
         w->moon_cd = 24;
         placed_pickup = true;
-    } else if (rng_f(w) < 0.06f) {
-        pickup_push(cols_power(&w->notes), w, w->safe_x, w->next_plat_y - 34.0f);
+    } else if (rng_f(w) < 0.02f) {
+        if (rng_f(w) < 0.5f) pickup_push(cols_power(&w->notes_up), w, w->safe_x, w->next_plat_y - 34.0f);
+        else                 pickup_push(cols_power(&w->notes_down), w, w->safe_x, w->next_plat_y - 34.0f);
         placed_pickup = true;
     } else if (rng_f(w) < 0.13f) {
         pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - 34.0f);
@@ -1711,9 +1782,9 @@ static void spawn_next_platform(GameWorld *w) {
                 float pr = rng_f(w);
                 if (height > 20000.0f && pr < 0.08f) {
                     pickup_push(cols_power(&w->chests), w, c_px + cw * 0.5f, c_py - 34.0f);
-                } else if (height > 8000.0f && pr < 0.12f && w->angry_cd == 0) {
+                } else if (height > 8000.0f && pr < 0.06f && w->angry_cd == 0) {
                     pickup_push(cols_power(&w->chilis), w, c_px + cw * 0.5f, c_py - 34.0f);
-                    w->angry_cd = 22;
+                    w->angry_cd = 34;
                 } else if (height > 8000.0f && pr < 0.22f && w->shield_cd == 0) {
                     pickup_push(cols_power(&w->shields), w, c_px + cw * 0.5f, c_py - 34.0f);
                     w->shield_cd = 20;
@@ -1734,7 +1805,8 @@ static void world_reset(GameWorld *w, bool start_playing) {
     w->gems.count  = 0; w->chilis.count = 0; w->shields.count = 0; w->hearts.count = 0;
     w->magnets.count = 0; w->coins_tbl.count = 0; w->bumps.count = 0;
     w->chests.count = 0; w->portals.count = 0; w->moons.count = 0; w->giants.count = 0;
-    w->cages.count = 0; w->umbrellas.count = 0; w->clovers.count = 0; w->notes.count = 0; w->birds.count = 0;
+    w->cages.count = 0; w->umbrellas.count = 0; w->clovers.count = 0;
+    w->notes_up.count = 0; w->notes_down.count = 0; w->birds.count = 0;
     w->puffs.count = 0; w->sparks.count = 0; w->shards.count = 0; w->rings.count = 0;
     w->floats.count = 0;
 
@@ -1750,7 +1822,7 @@ static void world_reset(GameWorld *w, bool start_playing) {
     w->giant_t = 0.0f; w->giant_cd = 10;
     w->umbrella_t = 0.0f; w->umbrella_cd = 12;
     w->clover_t = 0.0f; w->clover_cd = 14;
-    w->note_streak = 0;
+    w->note_step = 3;
     w->shield_t = 0.0f; w->shield_cd = 5;
     w->lives = world_max_lives(w); w->life_cd = 0; w->life_invuln_t = 0.0f; w->life_pop_t = 0.0f;
     w->shake_mag = 0.0f; w->shake_x = 0.0f; w->shake_y = 0.0f;
@@ -2092,6 +2164,37 @@ static void trigger_wall_bonk(GameWorld *w, AudioSys *au, float wall_x, float in
     audio_play(au, SND_BONK, 1.0f);
 }
 
+/* Both note directions are positive pickups: they walk a pentatonic pitch
+ * ladder and pay the same bonus. Up is warm, down is cool. */
+static void collect_notes(GameWorld *w, AudioSys *au, PowerupTable *tbl,
+                          int dir, float hit_r2, bool wrap_on, float dt) {
+    static const float PENTA[6] = { 1.0f, 1.125f, 1.25f, 1.5f, 1.667f, 2.0f };
+    for (int32_t i = (int32_t)tbl->count - 1; i >= 0; i--) {
+        uint32_t ui = (uint32_t)i;
+        tbl->bob[ui] += dt * 4.5f;
+        float dx = tbl->x[ui] - w->bx, dy = tbl->y[ui] - w->by;
+        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
+        if (dx * dx + dy * dy >= hit_r2) continue;
+
+        float px = tbl->x[ui], py = tbl->y[ui];
+        pickup_swap_remove(cols_power(tbl), ui);
+        if (dir > 0) {
+            if (w->note_step < 5u) w->note_step++;
+        } else {
+            if (w->note_step > 0u) w->note_step--;
+        }
+        float pitch = PENTA[w->note_step];
+        float cr = dir > 0 ? 1.0f : 0.55f;
+        float cg = dir > 0 ? 0.90f : 0.80f;
+        float cb = dir > 0 ? 0.45f : 1.0f;
+        w->bonus_score += 60;
+        w->run_coins += 2;
+        spawn_float(w, px, py - 16.0f, dir > 0 ? "+60 UP" : "+60 DOWN", cr, cg, cb, 1.1f);
+        spawn_ring(w, px, py, 16.0f, 0.30f, cr, cg, cb, 0.9f);
+        audio_play(au, SND_GEM, pitch);
+    }
+}
+
 static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *native, float dt) {
     w->time += dt;
     w->prev_bx = w->bx;
@@ -2421,7 +2524,8 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             pickup_swap_remove(cols_power(&w->chilis), ui);
             w->angry_t = 4.0f; w->angry_fx_t = 0.0f;
             w->run_chilis++;
-            w->vy = fminf(w->vy, -1040.0f);
+            /* Anger mode is about doubled gems and smash power, not a super jump. */
+            w->vy = fminf(w->vy, BOUNCE_VY);
             w->squash_x = 0.80f; w->squash_y = 1.24f; w->happy_t = 0.0f;
             w->bloom_boost = fmaxf(w->bloom_boost, 0.85f);
             add_shake(w, 8.0f);
@@ -2598,16 +2702,18 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
         if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
         if (dx * dx + dy * dy < (eff_r + 22.0f) * (eff_r + 22.0f)) {
             float px = w->cages.x[ui], py = w->cages.y[ui];
+            uint8_t bv = bird_variant_for(px, py);
             pickup_swap_remove(cols_power(&w->cages), ui);
             if (w->birds.count < CAP_BIRDS) {
                 uint32_t bi = w->birds.count++;
-                w->birds.x[bi]    = px;
-                w->birds.y[bi]    = py;
-                w->birds.vx[bi]   = (rng_f(w) < 0.5f ? -1.0f : 1.0f) * 55.0f;
-                w->birds.vy[bi]   = -240.0f;
-                w->birds.life[bi] = 2.6f;
+                w->birds.x[bi]       = px;
+                w->birds.y[bi]       = py;
+                w->birds.vx[bi]      = (rng_f(w) < 0.5f ? -1.0f : 1.0f) * 55.0f;
+                w->birds.vy[bi]      = -240.0f;
+                w->birds.life[bi]    = 2.6f;
+                w->birds.variant[bi] = bv;
             }
-            w->save.stat_birds_rescued++;
+            (void)mu_bignum_add_u64(&w->save.totals.birds, 1u);
             w->run_coins += 15;
             w->bonus_score += 150;
             w->happy_t = fmaxf(w->happy_t, 0.8f);
@@ -2630,6 +2736,7 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
                 w->birds.x[ui] = w->birds.x[last]; w->birds.y[ui] = w->birds.y[last];
                 w->birds.vx[ui] = w->birds.vx[last]; w->birds.vy[ui] = w->birds.vy[last];
                 w->birds.life[ui] = w->birds.life[last];
+                w->birds.variant[ui] = w->birds.variant[last];
             }
         }
     }
@@ -2666,25 +2773,9 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
         }
     }
 
-    /* Musical Notes: pentatonic ascending chime + bonus */
-    static const float PENTA[6] = { 1.0f, 1.125f, 1.25f, 1.5f, 1.667f, 2.0f };
-    for (int32_t i = (int32_t)w->notes.count - 1; i >= 0; i--) {
-        uint32_t ui = (uint32_t)i;
-        w->notes.bob[ui] += dt * 4.5f;
-        float dx = w->notes.x[ui] - w->bx, dy = w->notes.y[ui] - w->by;
-        if (wrap_on && fabsf(dx) > LOGICAL_W * 0.5f) dx = (dx > 0.0f) ? (dx - LOGICAL_W) : (dx + LOGICAL_W);
-        if (dx * dx + dy * dy < hit_r2) {
-            float px = w->notes.x[ui], py = w->notes.y[ui];
-            pickup_swap_remove(cols_power(&w->notes), ui);
-            float pitch = PENTA[w->note_streak % 6];
-            w->note_streak++;
-            w->bonus_score += 60;
-            w->run_coins += 2;
-            spawn_float(w, px, py - 16.0f, "+60", 1.0f, 0.90f, 0.45f, 1.1f);
-            spawn_ring(w, px, py, 16.0f, 0.30f, 1.0f, 0.90f, 0.45f, 0.9f);
-            audio_play(au, SND_GEM, pitch);
-        }
-    }
+    /* Musical Notes: up/down walk a pentatonic ladder, both pay +60/+2. */
+    collect_notes(w, au, &w->notes_up,   +1, hit_r2, wrap_on, dt);
+    collect_notes(w, au, &w->notes_down, -1, hit_r2, wrap_on, dt);
 
     /* Ambient 17-season particles + Rainy Season water-tile droplet splashes! */
     w->ambient_t += dt;
@@ -2979,7 +3070,8 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
     pickup_cull_and_bob(cols_power(&w->cages),     cull_y, 0.0f);
     pickup_cull_and_bob(cols_power(&w->umbrellas), cull_y, 0.0f);
     pickup_cull_and_bob(cols_power(&w->clovers),   cull_y, 0.0f);
-    pickup_cull_and_bob(cols_power(&w->notes),     cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->notes_up),   cull_y, 0.0f);
+    pickup_cull_and_bob(cols_power(&w->notes_down), cull_y, 0.0f);
 
     if (w->shield_t > 0.0f && w->vy > 0.0f && w->by + BALL_R >= w->camera_y + w->logical_h - 6.0f) {
         w->by = w->camera_y + w->logical_h - BALL_R - 8.0f;
@@ -3515,6 +3607,7 @@ typedef struct UiLayout {
     float sw, sh, uis, safe_top;
     Rect  btn_pause;
     Rect  btn_sound;
+    Rect  btn_sound_top;
     Rect  btn_wrap_top;
     Rect  btn_ctrl_top;
     Rect  btn_ctrl_l;
@@ -3555,11 +3648,13 @@ static UiLayout compute_ui_layout(uint32_t sw_u, uint32_t sh_u) {
 
     UiLayout ui = { .sw = sw, .sh = sh, .uis = uis, .safe_top = safe_top };
     float bsz = 44.0f * uis;
-    ui.btn_pause    = (Rect){ sw - 16.0f * uis - bsz, safe_top, bsz, bsz };
-    ui.btn_sound    = (Rect){ ui.btn_pause.x - 10.0f * uis - bsz, safe_top, bsz, bsz };
-    float wrap_w    = 88.0f * uis;
-    ui.btn_wrap_top = (Rect){ ui.btn_sound.x - 10.0f * uis - wrap_w, safe_top, wrap_w, bsz };
-    ui.btn_ctrl_top = (Rect){ ui.btn_wrap_top.x - 8.0f * uis - wrap_w, safe_top, wrap_w, bsz };
+    ui.btn_pause     = (Rect){ sw - 16.0f * uis - bsz, safe_top, bsz, bsz };
+    ui.btn_sound     = (Rect){ ui.btn_pause.x - 8.0f * uis - bsz, safe_top, bsz, bsz };
+    ui.btn_sound_top = (Rect){ sw - 16.0f * uis - bsz, safe_top, bsz, bsz };
+    float wrap_w    = 78.0f * uis;
+    float ctrl_w    = 70.0f * uis;
+    ui.btn_wrap_top = (Rect){ ui.btn_sound_top.x - 8.0f * uis - wrap_w, safe_top, wrap_w, bsz };
+    ui.btn_ctrl_top = (Rect){ ui.btn_wrap_top.x - 6.0f * uis - ctrl_w, safe_top, ctrl_w, bsz };
 
     float cbsz = 92.0f * uis, cpad = 16.0f * uis, cby = sh - cbsz - fmaxf(28.0f * uis, sh * 0.04f);
     ui.btn_ctrl_l = (Rect){ cpad, cby, cbsz, cbsz };
@@ -3589,8 +3684,8 @@ static UiLayout compute_ui_layout(uint32_t sw_u, uint32_t sh_u) {
     float tut_bw = 210.0f * uis;
     ui.btn_tut = (Rect){ (sw - tut_bw) * 0.5f, ui.tut_card.y + tut_h - 62.0f * uis, tut_bw, 48.0f * uis };
 
-    ui.btn_shop = (Rect){ ui.btn_help.x + ui.btn_help.w + 10.0f * uis, safe_top, 76.0f * uis, bsz };
-    float shop_w = 348.0f * uis, shop_h = 468.0f * uis;
+    ui.btn_shop = (Rect){ ui.btn_help.x + ui.btn_help.w + 8.0f * uis, safe_top, 68.0f * uis, bsz };
+    float shop_w = 348.0f * uis, shop_h = 440.0f * uis;
     ui.shop_card = (Rect){ (sw - shop_w) * 0.5f, sh * 0.5f - shop_h * 0.5f, shop_w, shop_h };
     ui.shop_close = (Rect){ (sw - tut_bw) * 0.5f, ui.shop_card.y + shop_h - 54.0f * uis, tut_bw, 42.0f * uis };
     /* 6 Shop Tabs */
@@ -3605,7 +3700,7 @@ static UiLayout compute_ui_layout(uint32_t sw_u, uint32_t sh_u) {
     for (int g = 0; g < 8; g++) {
         int row = g / 4, col = g % 4;
         ui.shop_grid[g] = (Rect){ gx0 + (float)col * (gw + ggap),
-                                  ui.shop_card.y + (104.0f + (float)row * (gh + 8.0f * uis)) * uis, gw, gh };
+                                  ui.shop_card.y + 104.0f * uis + (float)row * (gh + 8.0f * uis), gw, gh };
     }
     ui.shop_prev = (Rect){ ui.shop_card.x + 22.0f * uis, ui.shop_card.y + 318.0f * uis, 78.0f * uis, 34.0f * uis };
     ui.shop_next = (Rect){ ui.shop_card.x + shop_w - 100.0f * uis, ui.shop_card.y + 318.0f * uis, 78.0f * uis, 34.0f * uis };
@@ -3629,6 +3724,1051 @@ static UiLayout compute_ui_layout(uint32_t sw_u, uint32_t sh_u) {
     }
 #endif
     return ui;
+}
+
+/* ============================================================
+ * MUI UI (screens owned by mui: menu / tutorial / shop / pause / game over)
+ *
+ * Custom MuiPlatform adapter over AndroidApp touch state. The stock
+ * mui_platform_android() backend clobbers android_app->userData and the
+ * lifecycle callbacks owned by android_app.c, so it cannot be used here.
+ * Coordinate space matches the game: logical px (disp_w x disp_h after
+ * pre-rotation swap), scale = disp_w / LOGICAL_W so 1 dp == 1 logical unit.
+ * ============================================================ */
+
+#include "mui/mui.h"
+/* stb_image declarations only (implementation lives in vk_mobile.c). */
+#include "stb_image.h"
+
+typedef struct MuiPlat {
+    AndroidApp *app;
+    MuiEvent    queue[64];
+    uint32_t    q_head, q_tail, q_count;
+    uint32_t    fw, fh;       /* logical drawable px (post-rotation) */
+    uint32_t    seen_w, seen_h;
+    float       scale_v;
+    /* Transition snapshot: mui_event_drain polls until poll() returns 0, so
+     * events must be generated from state *changes*, never re-emitted from
+     * live touch state (that loops forever while a finger is down). */
+    bool        prev_down[APP_MAX_TOUCHES];
+    bool        prev_released[APP_MAX_TOUCHES]; /* released is sticky per frame */
+    float       prev_x[APP_MAX_TOUCHES], prev_y[APP_MAX_TOUCHES];
+} MuiPlat;
+
+static void mui_plat_push(MuiPlat *p, const MuiEvent *ev) {
+    if (p->q_count >= 64u) return;
+    p->queue[p->q_tail] = *ev;
+    p->q_tail = (p->q_tail + 1u) & 63u;
+    p->q_count++;
+}
+
+static void mui_plat_pointer(MuiPlat *p, MuiEvent *ev, uint16_t type, const TouchPoint *tp) {
+    memset(ev, 0, sizeof *ev);
+    ev->type = type;
+    ev->pointer.id = (uint32_t)(tp->id < 0 ? 0 : tp->id);
+    ev->pointer.pos = (MuiVec2){ tp->x, tp->y };
+    ev->pointer.delta = (MuiVec2){ tp->dx, tp->dy };
+    ev->pointer.pressure = 1.0f;
+    ev->pointer.device = MUI_DEVICE_TOUCH;
+    ev->pointer.down = (type == MUI_EVENT_POINTER_DOWN || type == MUI_EVENT_POINTER_MOVE);
+    (void)p;
+}
+
+static uint32_t mui_plat_poll(void *user, MuiEvent *out, uint32_t cap) {
+    MuiPlat *p = (MuiPlat *)user;
+    AndroidApp *app = p->app;
+    if (!app) return 0;
+    if (p->fw != p->seen_w || p->fh != p->seen_h) {
+        MuiEvent rev;
+        memset(&rev, 0, sizeof rev);
+        rev.type = MUI_EVENT_RESIZE;
+        rev.resize.w = p->fw;
+        rev.resize.h = p->fh;
+        rev.resize.scale = p->scale_v;
+        mui_plat_push(p, &rev);
+        p->seen_w = p->fw;
+        p->seen_h = p->fh;
+    }
+    for (uint32_t i = 0; i < APP_MAX_TOUCHES; i++) {
+        const TouchPoint *tp = &app->input.touches[i];
+        MuiEvent ev;
+        bool was_down = p->prev_down[i];
+        bool now_down = tp->down || tp->pressed;
+        bool rel_edge = tp->released && !p->prev_released[i];
+        if (!was_down && now_down) {
+            mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_DOWN, tp);
+            mui_plat_push(p, &ev);
+            if (rel_edge) { /* down+up landed in the same frame */
+                mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_UP, tp);
+                mui_plat_push(p, &ev);
+                now_down = false;
+            }
+        } else if (!was_down && rel_edge) {
+            mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_DOWN, tp);
+            mui_plat_push(p, &ev);
+            mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_UP, tp);
+            mui_plat_push(p, &ev);
+        } else if (was_down && now_down) {
+            if (tp->x != p->prev_x[i] || tp->y != p->prev_y[i]) {
+                mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_MOVE, tp);
+                ev.pointer.delta = (MuiVec2){ tp->x - p->prev_x[i],
+                                              tp->y - p->prev_y[i] };
+                mui_plat_push(p, &ev);
+            }
+            if (rel_edge && !tp->down) {
+                mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_UP, tp);
+                mui_plat_push(p, &ev);
+                now_down = false;
+            }
+        } else if (was_down && !now_down) {
+            mui_plat_pointer(p, &ev, MUI_EVENT_POINTER_UP, tp);
+            mui_plat_push(p, &ev);
+        }
+        p->prev_down[i] = now_down;
+        p->prev_released[i] = tp->released;
+        p->prev_x[i] = tp->x;
+        p->prev_y[i] = tp->y;
+    }
+    uint32_t n = 0;
+    while (n < cap && p->q_count > 0u) {
+        out[n++] = p->queue[p->q_head];
+        p->q_head = (p->q_head + 1u) & 63u;
+        p->q_count--;
+    }
+    return n;
+}
+
+static VkSurfaceKHR mui_plat_surface(void *user, VkInstance inst) {
+    (void)inst;
+    return ((MuiPlat *)user)->app ? ((MuiPlat *)user)->app->surface : VK_NULL_HANDLE;
+}
+static void mui_plat_drawable(void *user, uint32_t *w, uint32_t *h) {
+    MuiPlat *p = (MuiPlat *)user;
+    *w = p->fw ? p->fw : (p->app ? p->app->width : 0u);
+    *h = p->fh ? p->fh : (p->app ? p->app->height : 0u);
+}
+static float mui_plat_scale(void *user) { return ((MuiPlat *)user)->scale_v; }
+static MuiInsets mui_plat_insets(void *user) { (void)user; return (MuiInsets){0, 0, 0, 0}; }
+static void mui_plat_text_input(void *user, bool visible, MuiRect caret_px) {
+    (void)user; (void)visible; (void)caret_px;
+}
+static bool mui_plat_clip_get(void *user, char *buf, uint32_t cap) {
+    (void)user; (void)buf; (void)cap; return false;
+}
+static bool mui_plat_clip_set(void *user, const char *text) {
+    (void)user; (void)text; return false;
+}
+static double mui_plat_time(void *user) {
+    (void)user;
+    return (double)mu_time_now() / (double)mu_time_freq();
+}
+static void mui_plat_shutdown(void *user) { (void)user; }
+
+typedef enum MuiAction {
+    ACT_PLAY = 0,
+    ACT_HELP_OPEN,
+    ACT_TUT_CLOSE,
+    ACT_SHOP_OPEN,
+    ACT_SHOP_CLOSE,
+    ACT_SOUND,
+    ACT_WRAP,
+    ACT_CTRL,
+    ACT_OPACITY,
+    ACT_RESUME,
+    ACT_RESTART,
+    ACT_MENU_PAUSE,
+    ACT_REPLAY,
+    ACT_MENU_OVER,
+    ACT_LIFEUP,
+    ACT_PREV,
+    ACT_NEXT,
+    ACT_COS_BASE = 40,   /* + CosSlot */
+    ACT_TAB_BASE = 60,   /* + tab */
+    ACT_CELL_BASE = 80,  /* + grid cell 0..7 */
+} MuiAction;
+
+typedef struct MuiCellPreview {
+    MuiImage img;
+    float    iw, ih;
+} MuiCellPreview;
+
+typedef struct MuiApp {
+    MuiCtx    *ui;
+    AndroidApp *app;
+    GameWorld *world;
+    AudioSys  *audio;
+    GpuRes    *res;
+    MuiPlat    plat;
+    unsigned char *atlas_cpu;
+    int        atlas_w, atlas_h;
+    MuiImage   char_prev[CHAR_COUNT];
+    MuiImage   cos_prev[GEN_COS_COUNT];
+    MuiCellPreview cell_prev[8];
+    int        act_codes[256];
+    int        act_n;
+
+    MuiId scr_menu, scr_tut, scr_shop, scr_pause, scr_over;
+    MuiId btn_menu_sound, btn_menu_wrap, btn_menu_ctrl, lbl_menu_stats;
+    MuiId menu_hs_card, menu_hs_labels[5];
+    MuiId cos_btns[COS_SLOT_COUNT];
+    MuiId lbl_tut_lives, btn_tut;
+    MuiId lbl_shop_coins, shop_tab_btns[6];
+    MuiId shop_grid_rows[2], shop_cells[2][4];
+    MuiId shop_cell_labels[8], shop_cell_canvas[8];
+    MuiId shop_upg_box, btn_lifeup, lbl_stat_journey, lbl_stat_birds, lbl_stat_coins;
+    MuiId shop_pagerow, lbl_shop_page;
+    MuiId btn_pause_sound, btn_pause_wrap, btn_pause_ctrl, btn_pause_opacity;
+    MuiId lbl_over_score, lbl_over_note, lbl_over_newbest;
+    MuiId over_hs_card, over_hs_labels[5];
+
+    char dyn[64][56];
+    char shop_key[96];
+    MuiTheme theme;
+} MuiApp;
+
+static MuiApp g_mui_app;
+
+enum {
+    DYN_MENU_SOUND = 0, DYN_MENU_WRAP, DYN_MENU_CTRL, DYN_MENU_STATS,
+    DYN_TUT_LIVES, DYN_TUT_BTN,
+    DYN_SHOP_COINS, DYN_SHOP_PAGE, DYN_LIFEUP,
+    DYN_STAT_JOURNEY, DYN_STAT_BIRDS, DYN_STAT_COINS,
+    DYN_PAUSE_SOUND, DYN_PAUSE_WRAP, DYN_PAUSE_CTRL, DYN_PAUSE_OPACITY,
+    DYN_OVER_SCORE, DYN_OVER_NOTE,
+    DYN_MENU_HS0, DYN_MENU_HS1, DYN_MENU_HS2, DYN_MENU_HS3, DYN_MENU_HS4,
+    DYN_OVER_HS0, DYN_OVER_HS1, DYN_OVER_HS2, DYN_OVER_HS3, DYN_OVER_HS4,
+    DYN_COS0, DYN_COS1, DYN_COS2, DYN_COS3,
+    DYN_CELL0, DYN_CELL1, DYN_CELL2, DYN_CELL3,
+    DYN_CELL4, DYN_CELL5, DYN_CELL6, DYN_CELL7,
+};
+
+static void mui_dyn_set(MuiApp *ma, int slot, MuiId id, const char *text) {
+    if (!mui_id_valid(id) || slot < 0 || slot >= 64) return;
+    if (strcmp(ma->dyn[slot], text) != 0) {
+        snprintf(ma->dyn[slot], sizeof ma->dyn[slot], "%s", text);
+        mui_set_text(ma->ui, id, text);
+    }
+}
+
+static void mui_do_action(MuiApp *ma, int action) {
+    GameWorld *w = ma->world;
+    AudioSys *au = ma->audio;
+    struct android_app *native = ma->app ? ma->app->native : NULL;
+    if (!w) return;
+
+    if (action >= ACT_CELL_BASE && action < ACT_CELL_BASE + 8) {
+        /* Shop grid purchase / equip (mirrors the legacy pressed_btn 70..77 path). */
+        if (!(w->mode == MODE_START && w->shop_open && w->shop_tab < 5u)) return;
+        static const int TAB_OFFS[5]   = { 0, 0, 28, 52, 78 };
+        static const int TAB_COUNTS[5] = { CHAR_COUNT, 28, 24, 26, 26 };
+        int g = action - ACT_CELL_BASE;
+        int local_i = (int)w->shop_page * 8 + g;
+        if (local_i >= TAB_COUNTS[w->shop_tab]) return;
+        if (w->shop_tab == 0u) {
+            if ((w->save.char_owned_mask & (1ull << local_i)) == 0ull) {
+                uint32_t price = gen_char_price(local_i);
+                if (w->save.coins >= price) {
+                    w->save.coins -= price;
+                    w->save.char_owned_mask |= (1ull << local_i);
+                    audio_play(au, SND_GEM, 1.5f);
+                } else { audio_play(au, SND_BONK, 1.0f); return; }
+            } else { audio_play(au, SND_CLICK, 1.0f); }
+            w->save.char_eq = (uint8_t)local_i;
+            save_write(native, &w->save);
+        } else {
+            int cos_idx = TAB_OFFS[w->shop_tab] + local_i;
+            CosSlot slot = gen_cos_slot(cos_idx);
+            if (!save_cos_owned(&w->save, cos_idx)) {
+                uint32_t price = gen_cos_price(cos_idx);
+                if (w->save.coins >= price) {
+                    w->save.coins -= price;
+                    save_cos_grant(&w->save, cos_idx);
+                    w->save.gen_equipped[slot] = (uint8_t)(cos_idx + 1);
+                    audio_play(au, SND_GEM, 1.5f);
+                } else { audio_play(au, SND_BONK, 1.0f); return; }
+            } else {
+                w->save.gen_equipped[slot] =
+                    (w->save.gen_equipped[slot] == (uint8_t)(cos_idx + 1)) ? 0u : (uint8_t)(cos_idx + 1);
+                audio_play(au, SND_CLICK, 1.0f);
+            }
+            save_write(native, &w->save);
+        }
+        return;
+    }
+    if (action >= ACT_TAB_BASE && action < ACT_TAB_BASE + 6) {
+        if (w->mode == MODE_START && w->shop_open) {
+            w->shop_tab = (uint8_t)(action - ACT_TAB_BASE);
+            w->shop_page = 0u;
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        return;
+    }
+    if (action >= ACT_COS_BASE && action < ACT_COS_BASE + COS_SLOT_COUNT) {
+        if (w->mode == MODE_START && !w->tut_open && !w->shop_open) {
+            cosmetic_cycle(w, (CosSlot)(action - ACT_COS_BASE), native);
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        return;
+    }
+
+    switch (action) {
+    case ACT_PLAY:
+        if (w->mode == MODE_START && !w->tut_open && !w->shop_open) {
+            audio_play(au, SND_CLICK, 1.0f);
+            world_reset(w, true);
+        }
+        break;
+    case ACT_HELP_OPEN:
+        if (w->mode == MODE_START && !w->tut_open && !w->shop_open) {
+            w->tut_open = true;
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        break;
+    case ACT_TUT_CLOSE:
+        if (w->mode == MODE_START && w->tut_open) {
+            bool first_run = !save_tutorial_done(&w->save);
+            w->tut_open = false;
+            audio_play(au, SND_CLICK, 1.0f);
+            if (first_run) {
+                w->save.flags |= SAVE_FLAG_TUTORIAL_DONE;
+                save_write(native, &w->save);
+                world_reset(w, true);
+            }
+        }
+        break;
+    case ACT_SHOP_OPEN:
+        if (w->mode == MODE_START && !w->tut_open && !w->shop_open) {
+            w->shop_open = true;
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        break;
+    case ACT_SHOP_CLOSE:
+        if (w->mode == MODE_START && w->shop_open) {
+            w->shop_open = false;
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        break;
+    case ACT_SOUND:
+        w->save.flags ^= SAVE_FLAG_MUTED;
+        if (au) atomic_store_explicit(&au->muted, save_muted(&w->save), memory_order_relaxed);
+        save_write(native, &w->save);
+        audio_play(au, SND_CLICK, 1.0f);
+        break;
+    case ACT_WRAP:
+        w->save.flags ^= SAVE_FLAG_NO_WRAP;
+        save_write(native, &w->save);
+        audio_play(au, SND_CLICK, 1.0f);
+        break;
+    case ACT_CTRL:
+        w->save.flags ^= SAVE_FLAG_BTN_CTRL;
+        save_write(native, &w->save);
+        audio_play(au, SND_CLICK, 1.0f);
+        break;
+    case ACT_OPACITY: {
+        uint8_t op = w->save.btn_opacity ? w->save.btn_opacity : 50u;
+        op = (op >= 90u) ? 20u : (uint8_t)(op + 15u);
+        if (op > 90u) op = 90u;
+        w->save.btn_opacity = op;
+        save_write(native, &w->save);
+        audio_play(au, SND_CLICK, 1.0f);
+        break;
+    }
+    case ACT_RESUME:
+        if (w->mode == MODE_PAUSED) {
+            w->mode = MODE_PLAYING;
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        break;
+    case ACT_RESTART:
+        if (w->mode == MODE_PAUSED) {
+            audio_play(au, SND_CLICK, 1.0f);
+            world_reset(w, true);
+        }
+        break;
+    case ACT_MENU_PAUSE:
+        if (w->mode == MODE_PAUSED) {
+            save_record_score(native, &w->save, w->score,
+                              (int32_t)(w->max_height / 10.0f), &w->is_new_best);
+            cosmetic_commit_run(w, native);
+            audio_play(au, SND_CLICK, 1.0f);
+            world_reset(w, false);
+        }
+        break;
+    case ACT_REPLAY:
+        if (w->mode == MODE_GAMEOVER && w->gameover_t > 0.25f) {
+            audio_play(au, SND_CLICK, 1.0f);
+            world_reset(w, true);
+        }
+        break;
+    case ACT_MENU_OVER:
+        if (w->mode == MODE_GAMEOVER && w->gameover_t > 0.25f) {
+            audio_play(au, SND_CLICK, 1.0f);
+            world_reset(w, false);
+        }
+        break;
+    case ACT_LIFEUP:
+        if (w->mode == MODE_START && w->shop_open && w->save.max_lives_up < 3u) {
+            uint32_t price = 120u * (1u + (uint32_t)w->save.max_lives_up);
+            if (w->save.coins >= price) {
+                w->save.coins -= price;
+                w->save.max_lives_up++;
+                w->lives = world_max_lives(w);
+                save_write(native, &w->save);
+                audio_play(au, SND_LIFE_UP, 1.2f);
+            } else {
+                audio_play(au, SND_BONK, 1.0f);
+            }
+        }
+        break;
+    case ACT_PREV:
+    case ACT_NEXT:
+        if (w->mode == MODE_START && w->shop_open && w->shop_tab < 5u) {
+            static const int TAB_COUNTS[5] = { CHAR_COUNT, 28, 24, 26, 26 };
+            int pages = (TAB_COUNTS[w->shop_tab] + 7) / 8;
+            if (action == ACT_PREV)
+                w->shop_page = (uint8_t)((w->shop_page + pages - 1) % pages);
+            else
+                w->shop_page = (uint8_t)((w->shop_page + 1) % pages);
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static bool mui_btn_handler(MuiCtx *ui, MuiId id, const MuiEvent *ev, void *user) {
+    (void)ui; (void)id;
+    if (ev->type != MUI_EVENT_ACTIVATE) return false;
+    mui_do_action(&g_mui_app, *(const int *)user);
+    return true;
+}
+
+static void mui_back_pressed(MuiApp *ma) {
+    GameWorld *w = ma->world;
+    AudioSys *au = ma->audio;
+    struct android_app *native = ma->app ? ma->app->native : NULL;
+    if (!w) return;
+    (void)native;
+    if (w->mode == MODE_START && w->tut_open) { w->tut_open = false; audio_play(au, SND_CLICK, 1.0f); }
+    else if (w->mode == MODE_START && w->shop_open) { w->shop_open = false; audio_play(au, SND_CLICK, 1.0f); }
+    else if (w->mode == MODE_PLAYING) { w->mode = MODE_PAUSED; audio_play(au, SND_CLICK, 1.0f); }
+    else if (w->mode == MODE_PAUSED)  { w->mode = MODE_PLAYING; audio_play(au, SND_CLICK, 1.0f); }
+    else if (w->mode == MODE_GAMEOVER){ world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
+}
+
+/* ------------------------------------------------------------ mui styles --- */
+
+#define MUI_COL_GOLD   MUI_RGB(252, 199, 76)
+#define MUI_COL_DARK   MUI_RGB(38, 28, 56)
+#define MUI_COL_PANEL  MUI_RGBA(23, 18, 38, 242)
+#define MUI_COL_PANEL2 MUI_RGBA(34, 29, 52, 250)
+#define MUI_COL_LINE   MUI_RGB(99, 84, 140)
+#define MUI_COL_TEXT   MUI_RGB(250, 247, 242)
+#define MUI_COL_DIM    MUI_RGB(199, 194, 230)
+#define MUI_COL_SCrim  MUI_RGBA(13, 10, 25, 168)
+
+static void mui_apply_button_style(MuiApp *ma, MuiId id, bool primary, float font_size) {
+    MuiStyle st = {0};
+    st.bg = primary ? MUI_COL_GOLD : MUI_COL_PANEL2;
+    st.fg = primary ? MUI_COL_DARK : MUI_COL_TEXT;
+    st.border_color = primary ? MUI_RGBA(176, 118, 31, 255) : MUI_COL_LINE;
+    st.border_width = 1.5f;
+    st.radius[0] = st.radius[1] = st.radius[2] = st.radius[3] = 14.0f;
+    st.opacity = 1.0f;
+    st.type.size = font_size;
+    st.type.weight = MUI_WEIGHT_BOLD;
+    st.type.align = MUI_TEXT_CENTER;
+    mui_style(ma->ui, id, &st);
+}
+
+static MuiId mui_make_button(MuiApp *ma, MuiId parent, const char *text, int action,
+                             float w, float h, bool primary, float font_size) {
+    MuiId id = mui_button(ma->ui, parent, text);
+    mui_set_layout(ma->ui, id, &(MuiLayout){ .w = w, .h = h, .min_w = w, .min_h = h });
+    mui_apply_button_style(ma, id, primary, font_size);
+    int idx = ma->act_n++;
+    if (idx < 256) {
+        ma->act_codes[idx] = action;
+        mui_set_handler(ma->ui, id, mui_btn_handler, &ma->act_codes[idx]);
+    }
+    return id;
+}
+
+static MuiId mui_make_label(MuiApp *ma, MuiId parent, const char *text,
+                            float size, uint16_t weight, MuiColor color) {
+    /* Full-width label box so MUI_TEXT_CENTER actually centers the text
+     * (a hug-width label box makes centered text indistinguishable from
+     * left-aligned). Row-context labels override this back to hug. */
+    MuiId id = mui_styled_label(ma->ui, parent, text, size, weight, color, MUI_TEXT_CENTER);
+    mui_set_layout(ma->ui, id, &(MuiLayout){ .w = MUI_INF, .h = NAN });
+    return id;
+}
+
+static MuiId mui_make_card(MuiApp *ma, MuiId parent, float w, float pad, float gap) {
+    MuiCardDesc desc = {
+        .pad_dp = pad, .gap_dp = gap, .radius_dp = 20.0f, .border_w = 1.5f,
+        .bg = MUI_COL_PANEL, .border_color = MUI_COL_LINE,
+        .shadow_color = MUI_RGBA(0, 0, 0, 120), .shadow_blur = 12.0f, .shadow_y = 4.0f,
+    };
+    MuiId id = mui_card_ex(ma->ui, parent, &desc);
+    mui_set_layout(ma->ui, id, &(MuiLayout){
+        .mode = MUI_FLEX, .dir = MUI_COLUMN, .w = w, .gap = gap,
+        .padding = { pad, pad, pad, pad }, .cross_align = MUI_ALIGN_CENTER,
+    });
+    return id;
+}
+
+static MuiId mui_make_screen(MuiApp *ma, bool scrim, float pad_top) {
+    MuiId id = mui_box(ma->ui, mui_root(ma->ui), &(MuiLayout){
+        .mode = MUI_FLEX, .dir = MUI_COLUMN, .flex_grow = 1.0f, .w = MUI_INF,
+        .padding = { pad_top, 16.0f, 16.0f, 16.0f }, .gap = 12.0f,
+        .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_START,
+    });
+    if (scrim) {
+        MuiStyle st = {0};
+        st.bg = MUI_COL_SCrim;
+        st.opacity = 1.0f;
+        mui_style(ma->ui, id, &st);
+    }
+    mui_set_visible(ma->ui, id, false);
+    return id;
+}
+
+static MuiId mui_make_row(MuiApp *ma, MuiId parent, float gap, uint8_t main_align) {
+    return mui_box(ma->ui, parent, &(MuiLayout){
+        .mode = MUI_FLEX, .dir = MUI_ROW, .gap = gap,
+        .cross_align = MUI_ALIGN_CENTER, .main_align = main_align,
+    });
+}
+
+/* -------------------------------------------------------- mui screen build --- */
+
+/* ------------------------------------------- shop sprite previews --- */
+
+/* Crop one atlas sprite into a cached mui image (created on first use). */
+static MuiImage mui_preview_for(MuiApp *ma, bool is_char, int idx,
+                                float *out_w, float *out_h) {
+    if (out_w) *out_w = 0.0f;
+    if (out_h) *out_h = 0.0f;
+    if (!ma->res || !ma->atlas_cpu || !ma->atlas_w) return MUI_IMAGE_NIL;
+    MuiImage *slot = NULL;
+    uint16_t spr = 0;
+    if (is_char) {
+        if (idx < 0 || idx >= CHAR_COUNT) return MUI_IMAGE_NIL;
+        slot = &ma->char_prev[idx];
+        spr = ma->res->assets.char_spr[idx];
+    } else {
+        if (idx < 0 || idx >= GEN_COS_COUNT) return MUI_IMAGE_NIL;
+        slot = &ma->cos_prev[idx];
+        spr = ma->res->assets.cos_spr[idx];
+    }
+    const mu_sprite_rect *sr = mu_atlas_rect(&ma->res->assets.atlas, spr);
+    if (!sr) return MUI_IMAGE_NIL;
+    if (out_w) *out_w = sr->w;
+    if (out_h) *out_h = sr->h;
+    if (mui_id_valid(*slot)) return *slot;
+
+    int x0 = (int)(sr->u0 * (float)ma->atlas_w);
+    int y0 = (int)(sr->v0 * (float)ma->atlas_h);
+    int rw = (int)((sr->u1 - sr->u0) * (float)ma->atlas_w + 0.5f);
+    int rh = (int)((sr->v1 - sr->v0) * (float)ma->atlas_h + 0.5f);
+    if (rw < 1 || rh < 1 || x0 < 0 || y0 < 0 ||
+        x0 + rw > ma->atlas_w || y0 + rh > ma->atlas_h)
+        return MUI_IMAGE_NIL;
+    unsigned char *crop = (unsigned char *)malloc((size_t)rw * (size_t)rh * 4u);
+    if (!crop) return MUI_IMAGE_NIL;
+    for (int y = 0; y < rh; y++) {
+        memcpy(crop + (size_t)y * (size_t)rw * 4u,
+               ma->atlas_cpu + ((size_t)(y0 + y) * (size_t)ma->atlas_w + (size_t)x0) * 4u,
+               (size_t)rw * 4u);
+    }
+    *slot = mui_image_from_bytes(ma->ui, (uint32_t)rw, (uint32_t)rh, crop, "preview");
+    free(crop);
+    return *slot;
+}
+
+static void mui_cell_preview_paint(MuiCtx *ui, MuiId id, const MuiBox *box,
+                                   const MuiStyle *style, void *user,
+                                   MuiPaint *paint) {
+    (void)ui; (void)id; (void)style;
+    MuiCellPreview *cell = (MuiCellPreview *)user;
+    if (!cell || !mui_id_valid(cell->img) || cell->iw <= 0.0f || cell->ih <= 0.0f)
+        return;
+    float s = box->w / cell->iw;
+    float sh = box->h / cell->ih;
+    if (sh < s) s = sh;
+    if (s <= 0.0f) return;
+    float w = cell->iw * s, h = cell->ih * s;
+    MuiRect r = { box->x + (box->w - w) * 0.5f, box->y + (box->h - h) * 0.5f, w, h };
+    mui_paint_image(paint, r, cell->img, MUI_RGBA(255, 255, 255, 255));
+}
+
+static void mui_build_screens(MuiApp *ma) {
+    MuiCtx *ui = ma->ui;
+    (void)ui;
+
+    /* ---- main menu ---- */
+    ma->scr_menu = mui_make_screen(ma, false, 42.0f);
+    {
+        MuiId top = mui_make_row(ma, ma->scr_menu, 8.0f, MUI_ALIGN_START);
+        mui_set_layout(ui, top, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF, .gap = 8.0f,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_START,
+        });
+        mui_make_button(ma, top, "?", ACT_HELP_OPEN, 44.0f, 40.0f, false, 18.0f);
+        mui_make_button(ma, top, "SHOP", ACT_SHOP_OPEN, 68.0f, 40.0f, false, 13.0f);
+        MuiId spacer = mui_box(ui, top, &(MuiLayout){ .flex_grow = 1.0f, .h = 1.0f });
+        (void)spacer;
+        ma->btn_menu_ctrl = mui_make_button(ma, top, "DRAG", ACT_CTRL, 70.0f, 40.0f, false, 12.0f);
+        ma->btn_menu_wrap = mui_make_button(ma, top, "WRAP: ON", ACT_WRAP, 78.0f, 40.0f, false, 11.0f);
+        ma->btn_menu_sound = mui_make_button(ma, top, "SOUND", ACT_SOUND, 64.0f, 40.0f, false, 11.0f);
+    }
+    /* mui flex centers a whole line by its widest child, so fixed-width
+     * blocks under the full-width top row would hug the left edge. Wrap
+     * them in full-width centered rows instead. Vertical spacers balance
+     * the empty space below the content. */
+    mui_box(ui, ma->scr_menu, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f, .h = 1.0f });
+    mui_make_label(ma, ma->scr_menu, "BOUNCE UP", 44.0f, MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+    mui_make_label(ma, ma->scr_menu, "Climb the sunlit sky. Don't fall.", 14.0f,
+                   MUI_WEIGHT_NORMAL, MUI_COL_TEXT);
+    {
+        MuiId row = mui_make_row(ma, ma->scr_menu, 0.0f, MUI_ALIGN_CENTER);
+        mui_set_layout(ui, row, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
+        });
+        mui_make_button(ma, row, "PLAY", ACT_PLAY, 230.0f, 56.0f, true, 22.0f);
+    }
+    {
+        MuiId row = mui_make_row(ma, ma->scr_menu, 0.0f, MUI_ALIGN_CENTER);
+        mui_set_layout(ui, row, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
+        });
+        MuiId leg = mui_make_card(ma, row, 332.0f, 12.0f, 6.0f);
+        mui_set_layout(ui, leg, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_COLUMN, .w = 332.0f, .gap = 6.0f,
+            .padding = { 12.0f, 12.0f, 12.0f, 12.0f }, .cross_align = MUI_ALIGN_CENTER,
+        });
+        mui_make_label(ma, leg, "Solid    Spring    Moving    Fragile", 12.0f,
+                       MUI_WEIGHT_MEDIUM, MUI_COL_DIM);
+    }
+    {
+        MuiId row = mui_make_row(ma, ma->scr_menu, 6.0f, MUI_ALIGN_CENTER);
+        mui_set_layout(ui, row, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF, .gap = 6.0f,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
+        });
+        for (int s = 0; s < (int)COS_SLOT_COUNT; s++)
+            ma->cos_btns[s] = mui_make_button(ma, row, COS_SLOT_LABELS[s],
+                                              ACT_COS_BASE + s, 88.0f, 44.0f, false, 10.0f);
+    }
+    {
+        MuiId row = mui_make_row(ma, ma->scr_menu, 0.0f, MUI_ALIGN_CENTER);
+        mui_set_layout(ui, row, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
+        });
+        ma->menu_hs_card = mui_make_card(ma, row, 280.0f, 10.0f, 6.0f);
+        mui_make_label(ma, ma->menu_hs_card, "HIGH SCORES", 12.0f, MUI_WEIGHT_BOLD, MUI_COL_DIM);
+        for (int i = 0; i < 5; i++)
+            ma->menu_hs_labels[i] = mui_make_label(ma, ma->menu_hs_card, "", 14.0f,
+                                                   MUI_WEIGHT_MEDIUM, MUI_COL_TEXT);
+    }
+    ma->lbl_menu_stats = mui_make_label(ma, ma->scr_menu, "", 13.0f,
+                                        MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+    mui_box(ui, ma->scr_menu, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f, .h = 1.0f });
+
+    /* ---- tutorial ---- */
+    ma->scr_tut = mui_make_screen(ma, true, 0.0f);
+    {
+        /* center the card vertically with a growing spacer on top */
+        mui_box(ui, ma->scr_tut, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+        MuiId card = mui_make_card(ma, ma->scr_tut, 320.0f, 16.0f, 10.0f);
+        mui_make_label(ma, card, "HOW TO PLAY", 22.0f, MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+        static const char *const lines[6] = {
+            "Drag to steer Mochi",
+            "Bounce! Don't fall.",
+            "Springs launch you high",
+            "Stars +50 points",
+            "Fragile breaks fast!",
+            "Chili = ANGRY 2x  -  Shield saves you",
+        };
+        for (int k = 0; k < 6; k++)
+            mui_make_label(ma, card, lines[k], 13.0f, MUI_WEIGHT_NORMAL, MUI_COL_TEXT);
+        ma->lbl_tut_lives = mui_make_label(ma, card, "", 12.0f, MUI_WEIGHT_NORMAL, MUI_COL_DIM);
+        ma->btn_tut = mui_make_button(ma, card, "PLAY!", ACT_TUT_CLOSE, 210.0f, 48.0f, true, 19.0f);
+        mui_box(ui, ma->scr_tut, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+    }
+
+    /* ---- shop ---- */
+    ma->scr_shop = mui_make_screen(ma, true, 0.0f);
+    {
+        mui_box(ui, ma->scr_shop, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+        MuiId card = mui_make_card(ma, ma->scr_shop, 348.0f, 14.0f, 8.0f);
+        mui_make_label(ma, card, "SHOP", 20.0f, MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+        ma->lbl_shop_coins = mui_make_label(ma, card, "", 14.0f, MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+        static const char *const tab_names[6] = { "CHARS", "HEAD", "FACE", "NECK", "BACK", "UPGR" };
+        MuiId tabs = mui_make_row(ma, card, 4.0f, MUI_ALIGN_CENTER);
+        for (int t = 0; t < 6; t++)
+            ma->shop_tab_btns[t] = mui_make_button(ma, tabs, tab_names[t],
+                                                   ACT_TAB_BASE + t, 50.0f, 30.0f, false, 9.0f);
+        for (int r = 0; r < 2; r++) {
+            ma->shop_grid_rows[r] = mui_make_row(ma, card, 6.0f, MUI_ALIGN_CENTER);
+            for (int c = 0; c < 4; c++) {
+                int g = r * 4 + c;
+                MuiId cell = mui_box(ui, ma->shop_grid_rows[r], &(MuiLayout){
+                    .mode = MUI_FLEX, .dir = MUI_COLUMN, .w = 76.0f, .h = 72.0f,
+                    .padding = { 4.0f, 4.0f, 4.0f, 4.0f }, .gap = 2.0f,
+                    .cross_align = MUI_ALIGN_CENTER,
+                });
+                mui_apply_button_style(ma, cell, false, 10.0f);
+                mui_set_flags(ui, cell, MUI_FLAG_HIT, 0);
+                int aidx = ma->act_n++;
+                if (aidx < 256) {
+                    ma->act_codes[aidx] = ACT_CELL_BASE + g;
+                    mui_set_handler(ui, cell, mui_btn_handler, &ma->act_codes[aidx]);
+                }
+                MuiId cv = mui_canvas(ui, cell, mui_cell_preview_paint, &ma->cell_prev[g]);
+                mui_set_layout(ui, cv, &(MuiLayout){ .w = MUI_INF, .h = 32.0f });
+                ma->shop_cell_canvas[g] = cv;
+                ma->shop_cell_labels[g] = mui_make_label(ma, cell, "", 10.0f,
+                                                         MUI_WEIGHT_MEDIUM, MUI_COL_TEXT);
+                ma->shop_cells[r][c] = cell;
+            }
+        }
+        ma->shop_upg_box = mui_box(ui, card, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_COLUMN, .w = MUI_INF, .gap = 8.0f,
+            .cross_align = MUI_ALIGN_CENTER,
+        });
+        ma->btn_lifeup = mui_make_button(ma, ma->shop_upg_box, "", ACT_LIFEUP,
+                                         308.0f, 48.0f, false, 13.0f);
+        ma->lbl_stat_journey = mui_make_label(ma, ma->shop_upg_box, "", 14.0f,
+                                              MUI_WEIGHT_BOLD, MUI_COL_TEXT);
+        ma->lbl_stat_birds = mui_make_label(ma, ma->shop_upg_box, "", 14.0f,
+                                            MUI_WEIGHT_BOLD, MUI_COL_TEXT);
+        ma->lbl_stat_coins = mui_make_label(ma, ma->shop_upg_box, "", 13.0f,
+                                            MUI_WEIGHT_MEDIUM, MUI_COL_GOLD);
+        ma->shop_pagerow = mui_make_row(ma, card, 8.0f, MUI_ALIGN_CENTER);
+        mui_make_button(ma, ma->shop_pagerow, "< PREV", ACT_PREV, 78.0f, 34.0f, false, 11.0f);
+        ma->lbl_shop_page = mui_make_label(ma, ma->shop_pagerow, "", 13.0f,
+                                           MUI_WEIGHT_BOLD, MUI_COL_TEXT);
+        /* row-context label: hug width again (full-width would starve NEXT) */
+        mui_set_layout(ui, ma->lbl_shop_page, &(MuiLayout){ .w = NAN, .h = NAN });
+        mui_make_button(ma, ma->shop_pagerow, "NEXT >", ACT_NEXT, 78.0f, 34.0f, false, 11.0f);
+        mui_make_button(ma, card, "CLOSE", ACT_SHOP_CLOSE, 210.0f, 44.0f, true, 17.0f);
+        mui_box(ui, ma->scr_shop, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+    }
+
+    /* ---- pause ---- */
+    ma->scr_pause = mui_make_screen(ma, true, 0.0f);
+    {
+        mui_box(ui, ma->scr_pause, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+        MuiId card = mui_make_card(ma, ma->scr_pause, 296.0f, 16.0f, 10.0f);
+        mui_make_label(ma, card, "PAUSED", 26.0f, MUI_WEIGHT_BOLD, MUI_COL_TEXT);
+        mui_make_button(ma, card, "RESUME", ACT_RESUME, 248.0f, 48.0f, true, 19.0f);
+        mui_make_button(ma, card, "RESTART", ACT_RESTART, 248.0f, 46.0f, false, 17.0f);
+        ma->btn_pause_sound = mui_make_button(ma, card, "", ACT_SOUND, 248.0f, 46.0f, false, 16.0f);
+        ma->btn_pause_wrap = mui_make_button(ma, card, "", ACT_WRAP, 248.0f, 46.0f, false, 16.0f);
+        ma->btn_pause_ctrl = mui_make_button(ma, card, "", ACT_CTRL, 248.0f, 46.0f, false, 15.0f);
+        ma->btn_pause_opacity = mui_make_button(ma, card, "", ACT_OPACITY, 248.0f, 46.0f, false, 16.0f);
+        mui_make_button(ma, card, "MENU", ACT_MENU_PAUSE, 248.0f, 46.0f, false, 17.0f);
+        mui_box(ui, ma->scr_pause, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+    }
+
+    /* ---- game over ---- */
+    ma->scr_over = mui_make_screen(ma, true, 0.0f);
+    {
+        mui_box(ui, ma->scr_over, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+        MuiId card = mui_make_card(ma, ma->scr_over, 316.0f, 16.0f, 10.0f);
+        mui_make_label(ma, card, "GAME OVER", 28.0f, MUI_WEIGHT_BOLD, MUI_COL_TEXT);
+        ma->lbl_over_newbest = mui_make_label(ma, card, "NEW HIGH SCORE", 13.0f,
+                                              MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+        ma->lbl_over_score = mui_make_label(ma, card, "0", 44.0f, MUI_WEIGHT_BOLD, MUI_COL_TEXT);
+        ma->lbl_over_note = mui_make_label(ma, card, "", 13.0f, MUI_WEIGHT_MEDIUM, MUI_COL_GOLD);
+        MuiId row = mui_make_row(ma, card, 12.0f, MUI_ALIGN_CENTER);
+        mui_make_button(ma, row, "PLAY AGAIN", ACT_REPLAY, 148.0f, 52.0f, true, 16.0f);
+        mui_make_button(ma, row, "MENU", ACT_MENU_OVER, 148.0f, 52.0f, false, 18.0f);
+        ma->over_hs_card = mui_make_card(ma, card, 266.0f, 10.0f, 6.0f);
+        mui_make_label(ma, ma->over_hs_card, "TOP SCORES", 12.0f, MUI_WEIGHT_BOLD, MUI_COL_DIM);
+        for (int i = 0; i < 5; i++)
+            ma->over_hs_labels[i] = mui_make_label(ma, ma->over_hs_card, "", 14.0f,
+                                                   MUI_WEIGHT_MEDIUM, MUI_COL_TEXT);
+        mui_box(ui, ma->scr_over, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
+    }
+
+    mui_set_visible(ui, ma->menu_hs_card, false);
+    mui_set_visible(ui, ma->over_hs_card, false);
+    mui_set_visible(ui, ma->lbl_over_newbest, false);
+    mui_set_visible(ui, ma->lbl_over_note, false);
+}
+
+/* --------------------------------------------------------- mui dynamic sync --- */
+
+static void mui_sync_dynamic(MuiApp *ma) {
+    GameWorld *w = ma->world;
+    MuiCtx *ui = ma->ui;
+    if (!w || !ui) return;
+    char buf[96];
+    char bn[48];
+
+    bool is_menu = (w->mode == MODE_START && !w->tut_open && !w->shop_open);
+    bool is_tut  = (w->mode == MODE_START && w->tut_open);
+    bool is_shop = (w->mode == MODE_START && w->shop_open);
+    mui_set_visible(ui, ma->scr_menu, is_menu);
+    mui_set_visible(ui, ma->scr_tut, is_tut);
+    mui_set_visible(ui, ma->scr_shop, is_shop);
+    mui_set_visible(ui, ma->scr_pause, w->mode == MODE_PAUSED);
+    mui_set_visible(ui, ma->scr_over, w->mode == MODE_GAMEOVER);
+
+    /* menu dynamic bits */
+    mui_dyn_set(ma, DYN_MENU_SOUND, ma->btn_menu_sound, save_muted(&w->save) ? "SND OFF" : "SND ON");
+    mui_dyn_set(ma, DYN_MENU_WRAP, ma->btn_menu_wrap, save_wrap(&w->save) ? "WRAP: ON" : "WRAP: OFF");
+    mui_dyn_set(ma, DYN_MENU_CTRL, ma->btn_menu_ctrl, save_btn_ctrl(&w->save) ? "BTNS" : "DRAG");
+    mu_bignum_to_short(&w->save.totals.score, bn, sizeof bn);
+    snprintf(buf, sizeof buf, "JOURNEY %s", bn);
+    mui_dyn_set(ma, DYN_MENU_STATS, ma->lbl_menu_stats, buf);
+    mui_set_visible(ui, ma->menu_hs_card, w->save.count > 0u);
+    for (int i = 0; i < 5; i++) {
+        if ((uint32_t)i < w->save.count) {
+            snprintf(buf, sizeof buf, "%d. %d  %dm", i + 1,
+                     w->save.scores[i].score, w->save.scores[i].alt_m);
+            mui_dyn_set(ma, DYN_MENU_HS0 + i, ma->menu_hs_labels[i], buf);
+            mui_set_visible(ui, ma->menu_hs_labels[i], true);
+        } else {
+            mui_set_visible(ui, ma->menu_hs_labels[i], false);
+        }
+    }
+    for (int s = 0; s < (int)COS_SLOT_COUNT; s++) {
+        uint32_t have = cosmetic_unlocked_count(&w->save, (CosSlot)s);
+        uint32_t pos  = cosmetic_equipped_pos(&w->save, (CosSlot)s);
+        snprintf(buf, sizeof buf, "%s %u/%u", COS_SLOT_LABELS[s], pos, have);
+        mui_dyn_set(ma, DYN_COS0 + s, ma->cos_btns[s], buf);
+    }
+
+    /* tutorial */
+    snprintf(buf, sizeof buf, "%d lives - climb high!",
+             3 + (int)w->save.max_lives_up);
+    mui_dyn_set(ma, DYN_TUT_LIVES, ma->lbl_tut_lives, buf);
+    mui_dyn_set(ma, DYN_TUT_BTN, ma->btn_tut, save_tutorial_done(&w->save) ? "GOT IT!" : "PLAY!");
+
+    /* shop */
+    snprintf(buf, sizeof buf, "COINS: %u", w->save.coins);
+    mui_dyn_set(ma, DYN_SHOP_COINS, ma->lbl_shop_coins, buf);
+    bool is_upg = (w->shop_tab == 5u);
+    mui_set_visible(ui, ma->shop_upg_box, is_upg);
+    mui_set_visible(ui, ma->shop_pagerow, !is_upg);
+    for (int r = 0; r < 2; r++) mui_set_visible(ui, ma->shop_grid_rows[r], !is_upg);
+    if (is_upg) {
+        if (w->save.max_lives_up < 3u) {
+            uint32_t price = 120u * (1u + (uint32_t)w->save.max_lives_up);
+            snprintf(buf, sizeof buf, "MAX HEARTS %d->%d (%u)", 3 + w->save.max_lives_up,
+                     4 + w->save.max_lives_up, price);
+        } else {
+            snprintf(buf, sizeof buf, "MAX HEARTS: 6 (MAXED)");
+        }
+        mui_dyn_set(ma, DYN_LIFEUP, ma->btn_lifeup, buf);
+        mu_bignum_to_short(&w->save.totals.score, bn, sizeof bn);
+        snprintf(buf, sizeof buf, "JOURNEY SCORE: %s", bn);
+        mui_dyn_set(ma, DYN_STAT_JOURNEY, ma->lbl_stat_journey, buf);
+        mu_bignum_to_short(&w->save.totals.birds, bn, sizeof bn);
+        snprintf(buf, sizeof buf, "BIRDS FREED: %s", bn);
+        mui_dyn_set(ma, DYN_STAT_BIRDS, ma->lbl_stat_birds, buf);
+        mu_bignum_to_short(&w->save.totals.coins, bn, sizeof bn);
+        snprintf(buf, sizeof buf, "LIFETIME COINS: %s", bn);
+        mui_dyn_set(ma, DYN_STAT_COINS, ma->lbl_stat_coins, buf);
+    } else {
+        static const int TAB_OFFS[5]   = { 0, 0, 28, 52, 78 };
+        static const int TAB_COUNTS[5] = { CHAR_COUNT, 28, 24, 26, 26 };
+        int pages = (TAB_COUNTS[w->shop_tab] + 7) / 8;
+        snprintf(buf, sizeof buf, "%d / %d", (int)w->shop_page + 1, pages);
+        mui_dyn_set(ma, DYN_SHOP_PAGE, ma->lbl_shop_page, buf);
+        for (int g = 0; g < 8; g++) {
+            int local_i = (int)w->shop_page * 8 + g;
+            MuiId cell = ma->shop_cells[g / 4][g % 4];
+            bool vis = local_i < TAB_COUNTS[w->shop_tab];
+            mui_set_visible(ui, cell, vis);
+            if (!vis) continue;
+            char name[48];
+            const char *nm;
+            bool owned, worn;
+            if (w->shop_tab == 0u) {
+                snprintf(name, sizeof name, "%s", GEN_CHAR_NAMES[local_i]);
+                owned = (w->save.char_owned_mask & (1ull << local_i)) != 0ull;
+                worn  = (w->save.char_eq == (uint8_t)local_i);
+                nm = name;
+                if (worn) snprintf(buf, sizeof buf, "%s\nWORN", nm);
+                else if (owned) snprintf(buf, sizeof buf, "%s\nOWNED", nm);
+                else snprintf(buf, sizeof buf, "%s\n%u", nm, gen_char_price(local_i));
+            } else {
+                int cos_idx = TAB_OFFS[w->shop_tab] + local_i;
+                CosSlot slot = gen_cos_slot(cos_idx);
+                owned = save_cos_owned(&w->save, cos_idx);
+                worn  = (w->save.gen_equipped[slot] == (uint8_t)(cos_idx + 1));
+                if (worn) snprintf(buf, sizeof buf, "#%d\nWORN", local_i + 1);
+                else if (owned) snprintf(buf, sizeof buf, "#%d\nOWNED", local_i + 1);
+                else snprintf(buf, sizeof buf, "#%d\n%u", local_i + 1, gen_cos_price(cos_idx));
+            }
+            {
+                float pw = 0.0f, ph = 0.0f;
+                int pidx = (w->shop_tab == 0u) ? local_i
+                                               : TAB_OFFS[w->shop_tab] + local_i;
+                MuiImage pim = mui_preview_for(ma, w->shop_tab == 0u, pidx, &pw, &ph);
+                if (pim.index != ma->cell_prev[g].img.index ||
+                    pim.gen != ma->cell_prev[g].img.gen) {
+                    ma->cell_prev[g].img = pim;
+                    ma->cell_prev[g].iw = pw;
+                    ma->cell_prev[g].ih = ph;
+                    mui_invalidate(ui, ma->shop_cell_canvas[g], MUI_DIRTY_PAINT);
+                }
+            }
+            mui_dyn_set(ma, DYN_CELL0 + g, ma->shop_cell_labels[g], buf);
+        }
+    }
+
+    /* restyle tabs/cells only when shop state key changes */
+    {
+        char key[96];
+        snprintf(key, sizeof key, "%u|%u|%u|%u|%llu|%u|%u|%u|%u|%u|%u",
+                 (unsigned)w->shop_tab, (unsigned)w->shop_page, w->save.coins,
+                 (unsigned)w->save.char_eq,
+                 (unsigned long long)w->save.char_owned_mask,
+                 (unsigned)w->save.gen_equipped[0], (unsigned)w->save.gen_equipped[1],
+                 (unsigned)w->save.gen_equipped[2], (unsigned)w->save.gen_equipped[3],
+                 (unsigned)w->save.max_lives_up, w->save.count);
+        if (strcmp(key, ma->shop_key) != 0) {
+            snprintf(ma->shop_key, sizeof ma->shop_key, "%s", key);
+            for (int t = 0; t < 6; t++)
+                mui_apply_button_style(ma, ma->shop_tab_btns[t],
+                                       w->shop_tab == (uint8_t)t, 9.0f);
+            if (!is_upg) {
+                static const int TAB_OFFS2[5]   = { 0, 0, 28, 52, 78 };
+                static const int TAB_COUNTS2[5] = { CHAR_COUNT, 28, 24, 26, 26 };
+                for (int g = 0; g < 8; g++) {
+                    int local_i = (int)w->shop_page * 8 + g;
+                    bool worn = false;
+                    if (local_i < TAB_COUNTS2[w->shop_tab]) {
+                        if (w->shop_tab == 0u) {
+                            worn = (w->save.char_eq == (uint8_t)local_i);
+                        } else {
+                            int cos_idx = TAB_OFFS2[w->shop_tab] + local_i;
+                            worn = (w->save.gen_equipped[gen_cos_slot(cos_idx)] ==
+                                    (uint8_t)(cos_idx + 1));
+                        }
+                    }
+                    mui_apply_button_style(ma, ma->shop_cells[g / 4][g % 4], worn, 10.0f);
+                }
+            }
+        }
+    }
+
+    /* pause */
+    mui_dyn_set(ma, DYN_PAUSE_SOUND, ma->btn_pause_sound,
+                save_muted(&w->save) ? "SOUND: OFF" : "SOUND: ON");
+    mui_dyn_set(ma, DYN_PAUSE_WRAP, ma->btn_pause_wrap,
+                save_wrap(&w->save) ? "EDGE WRAP: ON" : "EDGE WRAP: OFF");
+    mui_dyn_set(ma, DYN_PAUSE_CTRL, ma->btn_pause_ctrl,
+                save_btn_ctrl(&w->save) ? "CONTROLS: BUTTONS" : "CONTROLS: DRAG");
+    snprintf(buf, sizeof buf, "BTN OPACITY: %u%%",
+             (unsigned)(w->save.btn_opacity ? w->save.btn_opacity : 50u));
+    mui_dyn_set(ma, DYN_PAUSE_OPACITY, ma->btn_pause_opacity, buf);
+
+    /* game over */
+    int32_t shown = (int32_t)floorf(w->display_score + 0.5f);
+    snprintf(buf, sizeof buf, "%d", shown);
+    mui_dyn_set(ma, DYN_OVER_SCORE, ma->lbl_over_score, buf);
+    mui_set_visible(ui, ma->lbl_over_newbest, w->is_new_best);
+    mui_set_visible(ui, ma->lbl_over_note, w->unlock_note[0] != '\0');
+    mui_dyn_set(ma, DYN_OVER_NOTE, ma->lbl_over_note, w->unlock_note);
+    mui_set_visible(ui, ma->over_hs_card, w->save.count > 0u);
+    for (int i = 0; i < 5; i++) {
+        if ((uint32_t)i < w->save.count) {
+            snprintf(buf, sizeof buf, "%d. %d  %dm", i + 1,
+                     w->save.scores[i].score, w->save.scores[i].alt_m);
+            mui_dyn_set(ma, DYN_OVER_HS0 + i, ma->over_hs_labels[i], buf);
+            mui_set_visible(ui, ma->over_hs_labels[i], true);
+        } else {
+            mui_set_visible(ui, ma->over_hs_labels[i], false);
+        }
+    }
+}
+
+/* ------------------------------------------------------------ mui lifecycle --- */
+
+static void mui_app_init(MuiApp *ma, AndroidApp *app, Gpu *gpu, GameWorld *world, AudioSys *audio,
+                         GpuRes *res, uint32_t fw, uint32_t fh, float scale_v) {
+    memset(ma, 0, sizeof *ma);
+    ma->app = app;
+    ma->world = world;
+    ma->audio = audio;
+    ma->res = res;
+    ma->plat.app = app;
+    ma->plat.fw = fw;
+    ma->plat.fh = fh;
+    ma->plat.scale_v = scale_v;
+
+    ma->theme = mui_theme_dark();
+    MuiPlatform plat = {
+        .user = &ma->plat,
+        .poll = mui_plat_poll,
+        .surface = mui_plat_surface,
+        .drawable_size = mui_plat_drawable,
+        .scale = mui_plat_scale,
+        .insets = mui_plat_insets,
+        .text_input = mui_plat_text_input,
+        .clipboard_get = mui_plat_clip_get,
+        .clipboard_set = mui_plat_clip_set,
+        .time = mui_plat_time,
+        .shutdown = mui_plat_shutdown,
+        .data_dir = NULL,
+        .haptic = NULL,
+        .open_settings = NULL,
+    };
+    MuiConfig cfg = {
+        .max_nodes = 8192u,
+        .render_damage = MUI_RENDER_KEEP,
+        .theme = &ma->theme,
+    };
+    ma->ui = mui_create(gpu, &plat, &cfg);
+    /* The default theme paints an opaque BG on the root node, which would
+     * cover the game frame composited underneath (MUI_RENDER_KEEP).
+     * Make the root background transparent (alpha 1: a fully-zero color
+     * would be treated as "don't patch" by the style override). */
+    {
+        MuiStyle rst = {0};
+        rst.bg = MUI_RGBA(0, 0, 0, 1);
+        mui_style(ma->ui, mui_root(ma->ui), &rst);
+    }
+    /* Bundled UI font (matches the in-world font atlas): smooth coverage
+     * instead of mui's 5x7 fallback. Falls back to mui's system-font paths
+     * (Roboto/DroidSans) inside mui if the asset is missing. */
+    if (ma->app && ma->app->native) {
+        /* CPU copy of the atlas for shop preview crops (sprites are
+         * UV-addressed; previews are re-uploaded as small mui images). */
+        DataSpan atlas_asset = app_asset(ma->app->native, "art/atlas.png");
+        if (atlas_asset.data && atlas_asset.size) {
+            int ch = 0;
+            ma->atlas_cpu = stbi_load_from_memory(
+                (const unsigned char *)atlas_asset.data, (int)atlas_asset.size,
+                &ma->atlas_w, &ma->atlas_h, &ch, 4);
+        }
+        app_asset_free(atlas_asset);
+        DataSpan font_asset = app_asset(ma->app->native, "font/AdwaitaSans.ttf");
+        if (font_asset.data && font_asset.size) {
+            MuiFontId fid = mui_font_add(ma->ui, font_asset.data, font_asset.size);
+            if (fid) mui_font_set_default(ma->ui, fid);
+        }
+        app_asset_free(font_asset);
+    }
+    mui_build_screens(ma);
+}
+
+static void mui_app_destroy(MuiApp *ma) {
+    if (ma->ui) mui_destroy(ma->ui);
+    ma->ui = NULL;
+    free(ma->atlas_cpu);
+    ma->atlas_cpu = NULL;
 }
 
 static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLayout *ui) {
@@ -3685,7 +4825,7 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                 }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_help))     { w->pressed_btn = 25; continue; }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_shop))     { w->pressed_btn = 26; continue; }
-                if (pt_in_rect(tp->x, tp->y, ui->btn_sound))    { w->pressed_btn = 3; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_sound_top)) { w->pressed_btn = 3; continue; }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_wrap_top)) { w->pressed_btn = 8; continue; }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_ctrl_top)) { w->pressed_btn = 50; continue; }
                 int cos_hit = -1;
@@ -3813,7 +4953,9 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                 w->mode = MODE_PAUSED; w->steer_id = -1; w->has_touch = false;
                 audio_play(au, SND_CLICK, 1.0f); continue;
             } else if ((pb == 3 || pb == 6) &&
-                       (pt_in_rect(tp->x, tp->y, ui->btn_sound) || (w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_sound_modal)))) {
+                       (pt_in_rect(tp->x, tp->y, ui->btn_sound) ||
+                        pt_in_rect(tp->x, tp->y, ui->btn_sound_top) ||
+                        (w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_sound_modal)))) {
                 w->save.flags ^= SAVE_FLAG_MUTED;
                 atomic_store_explicit(&au->muted, save_muted(&w->save), memory_order_relaxed);
                 save_write(app->native, &w->save); audio_play(au, SND_CLICK, 1.0f); continue;
@@ -3848,7 +4990,7 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                 int cmd = pb - 10;
                 audio_play(au, SND_CLICK, 1.0f);
                 if (cmd == 0) {
-                    w->angry_t = 4.0f; w->vy = -1080.0f; audio_play(au, SND_ANGRY, 1.0f);
+                    w->angry_t = 4.0f; w->vy = BOUNCE_VY; audio_play(au, SND_ANGRY, 1.0f);
                 } else if (cmd == 1) {
                     w->shield_t = 9.0f; audio_play(au, SND_SHIELD, 1.0f);
                 } else if (cmd == 2 && w->lives > 1) {
@@ -4063,11 +5205,17 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     const mu_sprite_rect *sp_bud_o       = spr_rect(as, SPR_PLAT_BUD_OPEN);
     const mu_sprite_rect *sp_rainbow     = spr_rect(as, SPR_PLAT_RAINBOW);
     const mu_sprite_rect *sp_cage        = spr_rect(as, SPR_BIRD_CAGE);
-    const mu_sprite_rect *sp_bird        = spr_rect(as, SPR_SONGBIRD);
+    static const SpriteId bird_spr_ids[BIRD_COLOR_COUNT] = {
+        SPR_SONGBIRD, SPR_SONGBIRD_GOLD, SPR_SONGBIRD_ROSE, SPR_SONGBIRD_MINT,
+        SPR_SONGBIRD_VIOLET, SPR_SONGBIRD_CORAL, SPR_SONGBIRD_SNOW, SPR_SONGBIRD_MIDNIGHT,
+    };
+    const mu_sprite_rect *sp_bird[BIRD_COLOR_COUNT];
+    for (uint32_t bvi = 0; bvi < BIRD_COLOR_COUNT; bvi++) sp_bird[bvi] = spr_rect(as, bird_spr_ids[bvi]);
     const mu_sprite_rect *sp_umb         = spr_rect(as, SPR_PICKUP_UMBRELLA);
     const mu_sprite_rect *sp_umb_open    = spr_rect(as, SPR_UMBRELLA_OPEN);
     const mu_sprite_rect *sp_clover      = spr_rect(as, SPR_PICKUP_CLOVER);
-    const mu_sprite_rect *sp_note        = spr_rect(as, SPR_PICKUP_NOTE);
+    const mu_sprite_rect *sp_note_up     = spr_rect(as, SPR_PICKUP_NOTE_UP);
+    const mu_sprite_rect *sp_note_down   = spr_rect(as, SPR_PICKUP_NOTE_DOWN);
     const mu_sprite_rect *sp_chest       = spr_rect(as, SPR_CHEST);
     const mu_sprite_rect *sp_portal      = spr_rect(as, SPR_PORTAL);
     const mu_sprite_rect *sp_gust        = spr_rect(as, SPR_GUST);
@@ -4180,13 +5328,26 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         PickupCols potc = cols_power(&w->portals); draw_pickups_soa(&batch_world, sp_portal,  &potc, 44.0f, w->time);
         PickupCols moonc = cols_power(&w->moons);  draw_pickups_soa(&batch_world, sp_moon,    &moonc, 30.0f, w->time);
         PickupCols gntc = cols_power(&w->giants);  draw_pickups_soa(&batch_world, sp_giant,   &gntc, 30.0f, w->time);
+        /* Caged songbird preview: draw the bird first, then the cage bars over it. */
+        for (uint32_t i = 0; i < w->cages.count; i++) {
+            float gy    = w->cages.y[i] + sinf(w->cages.bob[i]) * 4.0f;
+            float rot   = sinf(w->time * 2.2f + w->cages.bob[i]) * 0.18f;
+            float pulse = 1.0f + 0.06f * sinf(w->time * 4.5f + w->cages.bob[i]);
+            float d     = 5.2f * pulse;
+            uint8_t bv  = bird_variant_for(w->cages.x[i], w->cages.y[i]);
+            push_sprite_rot(&batch_world, sp_bird[bv],
+                            w->cages.x[i] - sinf(rot) * d, gy + cosf(rot) * d,
+                            22.0f * pulse, 20.0f * pulse, rot, 1, 1, 1, 1.0f, 0.0f);
+        }
         PickupCols cagc = cols_power(&w->cages);   draw_pickups_soa(&batch_world, sp_cage,    &cagc, 38.0f, w->time);
         PickupCols umbc = cols_power(&w->umbrellas); draw_pickups_soa(&batch_world, sp_umb,   &umbc, 30.0f, w->time);
         PickupCols clvc = cols_power(&w->clovers); draw_pickups_soa(&batch_world, sp_clover,  &clvc, 28.0f, w->time);
-        PickupCols notc = cols_power(&w->notes);   draw_pickups_soa(&batch_world, sp_note,    &notc, 26.0f, w->time);
+        PickupCols nuc = cols_power(&w->notes_up);   draw_pickups_soa(&batch_world, sp_note_up,   &nuc, 26.0f, w->time);
+        PickupCols ndc = cols_power(&w->notes_down); draw_pickups_soa(&batch_world, sp_note_down, &ndc, 26.0f, w->time);
         for (uint32_t i = 0; i < w->birds.count; i++) {
             float flap = 1.0f + 0.16f * sinf(w->time * 24.0f + (float)i);
-            push_sprite_rot(&batch_world, sp_bird, w->birds.x[i], w->birds.y[i], 30.0f, 26.0f * flap,
+            push_sprite_rot(&batch_world, sp_bird[w->birds.variant[i]], w->birds.x[i], w->birds.y[i],
+                            30.0f, 26.0f * flap,
                             (w->birds.vx[i] < 0.0f) ? -0.15f : 0.15f, 1, 1, 1, 1.0f, 0.0f);
         }
     }
@@ -4367,6 +5528,10 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     // 6. Screen-space UI (Composite pass: SDF cards + Atlas icons + Crisp Text)
     uint32_t ui_atlas_start = batch_world.count / 4u;
     float uis = ui->uis, sw = ui->sw, sh = ui->sh;
+    /* Screens owned by mui (menu/tutorial/shop/pause/game over) are drawn by
+     * mui_render() after fg_execute; the legacy blocks below are gated off. */
+    const bool mui_owns = (w->mode == MODE_START || w->mode == MODE_PAUSED ||
+                           w->mode == MODE_GAMEOVER);
 
     float panic_ui = eval_panic(w);
     if (panic_ui > 0.01f) {
@@ -4375,7 +5540,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                     1.0f, 0.48f, 0.22f, 0.34f * panic_ui * pulse, 0.0f);
     }
 
-    if (w->mode == MODE_PAUSED || w->mode == MODE_GAMEOVER) {
+    if (!mui_owns && (w->mode == MODE_PAUSED || w->mode == MODE_GAMEOVER)) {
         push_sdf_box(&batch_world, (Rect){ -4, -4, sw + 8, sh + 8 }, 0.0f, 0.0f, 0.05f, 0.04f, 0.10f, 0.68f, 0, 0, 0);
     }
 
@@ -4384,13 +5549,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_sdf_box(&batch_world, hud_pill, 16.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
 
         int32_t max_hp = world_max_lives(w);
-        Rect hpill = { 154.0f * uis, ui->safe_top + 6.0f * uis, (18.0f + 22.0f * (float)max_hp) * uis, 30.0f * uis };
+        Rect hpill = { 154.0f * uis, ui->safe_top + 6.0f * uis, (18.0f + 18.0f * (float)max_hp) * uis, 30.0f * uis };
         push_sdf_box(&batch_world, hpill, 15.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
         for (int h = 0; h < max_hp; h++) {
-            float hx  = hpill.x + (18.0f + 21.0f * (float)h) * uis;
+            float hx  = hpill.x + (17.0f + 18.0f * (float)h) * uis;
             float hy  = hpill.y + 15.0f * uis;
             float hsc = (h < w->lives && w->life_pop_t > 0.0f) ? (1.0f + 0.26f * w->life_pop_t) : 1.0f;
-            push_sprite(&batch_world, (h < w->lives) ? sp_heart : sp_heart0, hx, hy, 17.0f * uis * hsc, 17.0f * uis * hsc, 1, 1, 1, 0.98f, 0.0f);
+            push_sprite(&batch_world, (h < w->lives) ? sp_heart : sp_heart0, hx, hy, 15.0f * uis * hsc, 15.0f * uis * hsc, 1, 1, 1, 0.98f, 0.0f);
         }
 
         if (w->mode == MODE_PLAYING && save_btn_ctrl(&w->save)) {
@@ -4403,12 +5568,14 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             push_sprite(&batch_world, sp_btn_r, ui->btn_ctrl_r.x + ui->btn_ctrl_r.w * 0.5f, ui->btn_ctrl_r.y + ui->btn_ctrl_r.h * 0.5f, 38.0f * uis, 38.0f * uis, 1, 1, 1, ra, 0.0f);
         }
 
-        push_sdf_box(&batch_world, ui->btn_sound, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
-        push_sdf_box(&batch_world, ui->btn_pause, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
-        const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
-        const mu_sprite_rect *ic_ps  = spr_rect(as, w->mode == MODE_PAUSED ? SPR_ICO_PLAY : SPR_ICO_PAUSE);
-        push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
-        push_sprite(&batch_world, ic_ps,  ui->btn_pause.x + ui->btn_pause.w * 0.5f, ui->btn_pause.y + ui->btn_pause.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+        if (w->mode == MODE_PLAYING) {
+            push_sdf_box(&batch_world, ui->btn_sound, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_pause, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+            const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
+            const mu_sprite_rect *ic_ps  = spr_rect(as, SPR_ICO_PAUSE);
+            push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+            push_sprite(&batch_world, ic_ps,  ui->btn_pause.x + ui->btn_pause.w * 0.5f, ui->btn_pause.y + ui->btn_pause.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+        }
 
         if (w->combo >= 3) {
 #ifdef MUGFX_DIAGNOSTICS
@@ -4462,20 +5629,20 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
 #endif
     }
 
-    if (w->mode == MODE_START) {
-        push_sdf_box(&batch_world, ui->btn_ctrl_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
-        push_sdf_box(&batch_world, ui->btn_wrap_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
-        push_sdf_box(&batch_world, ui->btn_sound,    13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
-        const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
-        push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+    if (!mui_owns && w->mode == MODE_START) {
         if (!w->tut_open && !w->shop_open) {
+            push_sdf_box(&batch_world, ui->btn_ctrl_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_wrap_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_sound_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+            const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
+            push_sprite(&batch_world, ic_snd, ui->btn_sound_top.x + ui->btn_sound_top.w * 0.5f, ui->btn_sound_top.y + ui->btn_sound_top.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
             Rect hb = ui->btn_help;
             if (w->pressed_btn == 25) hb.y += 1.5f * uis;
             push_sdf_box(&batch_world, hb, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.99f, 0.78f, 0.30f);
             Rect sb2 = ui->btn_shop;
             if (w->pressed_btn == 26) sb2.y += 1.5f * uis;
             push_sdf_box(&batch_world, sb2, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
-            push_sprite(&batch_world, sp_coin, sb2.x + 15.0f * uis, sb2.y + sb2.h * 0.5f, 20.0f * uis, 20.0f * uis, 1, 1, 1, 1.0f, 0.0f);
+            push_sprite(&batch_world, sp_coin, sb2.x + 13.5f * uis, sb2.y + sb2.h * 0.5f, 18.0f * uis, 18.0f * uis, 1, 1, 1, 1.0f, 0.0f);
         }
 
         float p_dy = (w->pressed_btn == 1) ? 3.5f * uis : 0.0f;
@@ -4593,8 +5760,8 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_sdf_box(&batch_world, (Rect){ 74.0f * uis, ui->safe_top + 64.0f * uis, 118.0f * uis, 24.0f * uis },
                      11.0f * uis, 1.2f * uis, 0.15f, 0.11f, 0.22f, 0.72f, 0.99f, 0.78f, 0.30f);
 #endif
-    } else if (w->mode == MODE_PAUSED) {
-        Rect card = { (sw - 296.0f * uis) * 0.5f, sh * 0.19f, 296.0f * uis, 464.0f * uis };
+    } else if (!mui_owns && w->mode == MODE_PAUSED) {
+        Rect card = { (sw - 296.0f * uis) * 0.5f, sh * 0.19f, 296.0f * uis, 500.0f * uis };
         push_sdf_box(&batch_world, card, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.94f, 0.38f, 0.32f, 0.52f);
         Rect rsh = ui->btn_resume; rsh.y += 4.0f * uis;
         push_sdf_box(&batch_world, rsh,                   15.0f * uis, 0,          0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
@@ -4605,7 +5772,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_sdf_box(&batch_world, ui->btn_ctrl_modal,    15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
         push_sdf_box(&batch_world, ui->btn_opacity_modal, 15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
         push_sdf_box(&batch_world, ui->btn_menu,          15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-    } else if (w->mode == MODE_GAMEOVER) {
+    } else if (!mui_owns && w->mode == MODE_GAMEOVER) {
         float hs_h = (w->save.count > 0u) ? (44.0f + 24.0f * (float)w->save.count) * uis : 0.0f;
         float go_y = sh * 0.16f, hs_y = sh * 0.55f;
         float go_h = (w->save.count > 0u) ? ((hs_y - go_y) + hs_h + 24.0f * uis) : 330.0f * uis;
@@ -4637,6 +5804,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     }
 
     char buf[96];
+    char bignum_buf[40];
     if (w->mode == MODE_PLAYING || w->mode == MODE_PAUSED) {
         snprintf(buf, sizeof buf, "%d", w->score);
         push_text(&batch_world, as, buf, 26.0f * uis, ui->safe_top + 4.0f * uis,
@@ -4701,11 +5869,11 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
 #endif
     }
 
-    if (w->mode == MODE_START) {
+    if (!mui_owns && w->mode == MODE_START) {
       if (!w->tut_open && !w->shop_open) {
-        push_text(&batch_world, as, save_btn_ctrl(&w->save) ? "CTRL: BTNS" : "CTRL: DRAG",
-                  ui->btn_ctrl_top.x + ui->btn_ctrl_top.w * 0.5f, ui->btn_ctrl_top.y + 14.0f * uis,
-                  13.0f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+        push_text(&batch_world, as, save_btn_ctrl(&w->save) ? "BTNS" : "DRAG",
+                  ui->btn_ctrl_top.x + ui->btn_ctrl_top.w * 0.5f, ui->btn_ctrl_top.y + 13.0f * uis,
+                  13.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
         push_text(&batch_world, as, save_wrap(&w->save) ? "WRAP: ON" : "WRAP: OFF",
                   ui->btn_wrap_top.x + ui->btn_wrap_top.w * 0.5f, ui->btn_wrap_top.y + 14.0f * uis,
                   13.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
@@ -4753,7 +5921,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             push_text(&batch_world, as, "?", hb.x + hb.w * 0.5f, hb.y + 9.0f * uis, 24.0f * uis, 0, 0.99f, 0.78f, 0.30f, 1.0f, false);
             Rect sb3 = ui->btn_shop;
             if (w->pressed_btn == 26) sb3.y += 1.5f * uis;
-            push_text(&batch_world, as, "SHOP", sb3.x + sb3.w * 0.5f + 10.0f * uis, sb3.y + 14.0f * uis, 15.0f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+            push_text(&batch_world, as, "SHOP", sb3.x + sb3.w * 0.5f + 8.0f * uis, sb3.y + 14.0f * uis, 13.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
         } else if (w->tut_open) {
             Rect tc = ui->tut_card;
             push_text(&batch_world, as, "HOW TO PLAY", sw * 0.5f, tc.y + 16.0f * uis, 24.0f * uis, 0, 1.0f, 0.99f, 0.95f, 1.0f, true);
@@ -4769,7 +5937,8 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 push_text(&batch_world, as, tut_lines[k], tc.x + 132.0f * uis, ry - 7.0f * uis,
                           13.5f * uis, -1, 0.95f, 0.94f, 0.98f, 0.98f, false);
             }
-            push_text(&batch_world, as, "3 lives - climb as high as you can!", sw * 0.5f, tc.y + 288.0f * uis,
+            snprintf(buf, sizeof buf, "%d lives - climb as high as you can!", 3 + (int)w->save.max_lives_up);
+            push_text(&batch_world, as, buf, sw * 0.5f, tc.y + 288.0f * uis,
                       12.5f * uis, 0, 0.82f, 0.80f, 0.92f, 0.95f, false);
             float tb_dy = (w->pressed_btn == 24) ? 3.5f * uis : 0.0f;
             push_text(&batch_world, as, save_tutorial_done(&w->save) ? "GOT IT!" : "PLAY!",
@@ -4796,9 +5965,16 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                     snprintf(buf, sizeof buf, "MAX HEARTS: 6 (MAXED)");
                 }
                 push_text(&batch_world, as, buf, lr.x + lr.w * 0.5f + 10.0f * uis, lr.y + 18.0f * uis, 14.0f * uis, 0, 1.0f, 0.96f, 0.94f, 0.98f, false);
-                snprintf(buf, sizeof buf, "BIRDS RESCUED: %u", w->save.stat_birds_rescued);
+                mu_bignum_to_short(&w->save.totals.score, bignum_buf, sizeof bignum_buf);
+                snprintf(buf, sizeof buf, "JOURNEY SCORE: %s", bignum_buf);
+                push_text(&batch_world, as, buf, sw * 0.5f, sc3.y + 194.0f * uis, 15.0f * uis, 0, 1.0f, 0.98f, 0.94f, 0.95f, false);
+                mu_bignum_to_short(&w->save.totals.birds, bignum_buf, sizeof bignum_buf);
+                snprintf(buf, sizeof buf, "BIRDS FREED: %s", bignum_buf);
                 push_text(&batch_world, as, buf, sw * 0.5f, sc3.y + 220.0f * uis, 15.0f * uis, 0, 0.72f, 0.94f, 1.0f, 0.95f, false);
-                push_text(&batch_world, as, "52 CHARACTERS  |  104 COSMETICS", sw * 0.5f, sc3.y + 252.0f * uis, 11.5f * uis, 0, 0.88f, 0.86f, 0.96f, 0.85f, false);
+                mu_bignum_to_short(&w->save.totals.coins, bignum_buf, sizeof bignum_buf);
+                snprintf(buf, sizeof buf, "LIFETIME COINS: %s", bignum_buf);
+                push_text(&batch_world, as, buf, sw * 0.5f, sc3.y + 246.0f * uis, 13.5f * uis, 0, 1.0f, 0.84f, 0.30f, 0.90f, false);
+                push_text(&batch_world, as, "52 CHARACTERS  |  104 COSMETICS", sw * 0.5f, sc3.y + 284.0f * uis, 11.5f * uis, 0, 0.88f, 0.86f, 0.96f, 0.85f, false);
             } else {
                 static const int TAB_OFFS[5]   = { 0, 0, 28, 52, 78 };
                 static const int TAB_COUNTS[5] = { CHAR_COUNT, 28, 24, 26, 26 };
@@ -4842,7 +6018,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                      11.0f * uis, 1.2f * uis, 0.15f, 0.11f, 0.22f, 0.72f, 0.99f, 0.78f, 0.30f);
         }
 #endif
-    } else if (w->mode == MODE_PAUSED) {
+    } else if (!mui_owns && w->mode == MODE_PAUSED) {
         push_text(&batch_world, as, "PAUSED", sw * 0.5f, sh * 0.22f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
         push_text(&batch_world, as, "RESUME", sw * 0.5f, ui->btn_resume.y + 12.0f * uis, 20.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
         push_text(&batch_world, as, "RESTART", sw * 0.5f, ui->btn_restart.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
@@ -4855,7 +6031,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         snprintf(buf, sizeof buf, "BTN OPACITY: %u%%", (unsigned)(w->save.btn_opacity ? w->save.btn_opacity : 50u));
         push_text(&batch_world, as, buf, sw * 0.5f, ui->btn_opacity_modal.y + 13.0f * uis, 17.5f * uis, 0, 0.90f, 0.89f, 0.96f, 0.90f, false);
         push_text(&batch_world, as, "MENU", sw * 0.5f, ui->btn_menu.y + 13.0f * uis, 18.0f * uis, 0, 0.92f, 0.90f, 0.95f, 1.0f, false);
-    } else if (w->mode == MODE_GAMEOVER) {
+    } else if (!mui_owns && w->mode == MODE_GAMEOVER) {
         push_text(&batch_world, as, "GAME OVER", sw * 0.5f, sh * 0.195f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
         if (w->is_new_best) push_text(&batch_world, as, "NEW HIGH SCORE", sw * 0.5f, sh * 0.260f, 13.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
         snprintf(buf, sizeof buf, "%d", (int32_t)floorf(w->display_score + 0.5f));
@@ -5045,7 +6221,7 @@ void android_main(struct android_app *native) {
     mu_pcg32_init(&world.rng, mu_time_now(), 0xB0DCAFE1u);
     save_load(native, &world.save);
 
-    AudioSys audio;
+    static AudioSys audio; /* static: mu_audio_context is large */
     audio_init(&audio);
     atomic_store_explicit(&audio.muted, save_muted(&world.save), memory_order_relaxed);
 
@@ -5056,6 +6232,9 @@ void android_main(struct android_app *native) {
     world.logical_h = (float)disp_h / world.scale;
     world_reset(&world, false);
     world.tut_open = !save_tutorial_done(&world.save);
+
+    mui_app_init(&g_mui_app, &app, app.gpu, &world, &audio, &res, disp_w, disp_h,
+                 (float)disp_w / LOGICAL_W);
 
     uint64_t last_t = mu_time_now();
     bool was_paused = false;
@@ -5082,12 +6261,28 @@ void android_main(struct android_app *native) {
         world.logical_h = (float)disp_h / world.scale;
 
         UiLayout ui = compute_ui_layout(disp_w, disp_h);
-        handle_input(&app, &world, &audio, &ui);
 
         uint64_t cur_t = mu_time_now();
         float dt = (float)((double)(cur_t - last_t) * inv_freq);
         last_t = cur_t;
         if (dt < 0.0f) dt = 0.0f;
+        if (dt > 0.10f) dt = 0.10f;
+
+        /* mui owns menu/tutorial/shop/pause/game-over; legacy input only
+         * drives gameplay (steering, HUD buttons, debug) while playing. */
+        g_mui_app.plat.fw = disp_w;
+        g_mui_app.plat.fh = disp_h;
+        g_mui_app.plat.scale_v = (float)disp_w / LOGICAL_W;
+        bool mui_active = (world.mode != MODE_PLAYING);
+        if (mui_active && g_mui_app.ui) {
+            if (app.input.back_pressed) mui_back_pressed(&g_mui_app);
+            mui_sync_dynamic(&g_mui_app);
+            mui_new_frame(g_mui_app.ui, dt);
+            mui_layout(g_mui_app.ui);
+            mui_paint(g_mui_app.ui);
+        } else {
+            handle_input(&app, &world, &audio, &ui);
+        }
 #ifdef MUGFX_DIAGNOSTICS
         if (dt > 0.0005f) {
             float inst_fps = 1.0f / dt;
@@ -5105,12 +6300,17 @@ void android_main(struct android_app *native) {
 
         step_world(&world, &audio, native, dt);
         draw_frame(&app, &res, &world, &ui);
+        if (mui_active && g_mui_app.ui) {
+            mui_render(g_mui_app.ui);
+            mui_end_frame(g_mui_app.ui);
+        }
         app_end(&app);
     }
 
     audio_quit(&audio);
     if (app.gpu) {
         gpu_wait_idle(app.gpu);
+        mui_app_destroy(&g_mui_app);
         if (has_cache) (void)mugfx_cache_file_save(app.gpu, cache_path, 2u);
         if (HANDLE_VALID(res.pipe_comp)) pipe_destroy(app.gpu, res.pipe_comp);
         if (HANDLE_VALID(res.pipe_ui))   pipe_destroy(app.gpu, res.pipe_ui);

@@ -59,11 +59,11 @@ with open(os.path.join(out, "spirv.h"), "w") as f:
 PY
 
 echo "== 3/5 native library (mugfx/mobile vk_mobile + fg_mobile + android_app)"
-CFLAGS="-std=c11 -D_GNU_SOURCE $OPTFLAGS -fPIC -Wall -Wextra -Werror -fno-strict-aliasing -DVK_USE_PLATFORM_ANDROID_KHR -DVK_MOBILE_EXTERNAL_OA"
+CFLAGS="-std=c17 -D_GNU_SOURCE $OPTFLAGS -fPIC -Wall -Wextra -Werror -fno-strict-aliasing -DVK_USE_PLATFORM_ANDROID_KHR -DVK_MOBILE_EXTERNAL_OA -DMUI_WITH_SHAPING=0"
 if [ "${VK_VALIDATION:-0}" = "1" ]; then
     CFLAGS="$CFLAGS -DENABLE_VALIDATION"
 fi
-INC="-Isrc -I$OUT -I$MUGFX/mobile -I$MUGFX/mobile/optional -I$(dirname "$GLUE") -I$MUGFX/desktop/external/vulkan/include -I$MUGFX/mu_lib"
+INC="-Isrc -I$OUT -I$MUGFX/mobile -I$MUGFX/mobile/optional -I$(dirname "$GLUE") -I$MUGFX/desktop/external/vulkan/include -I$MUGFX/desktop/external -I$MUGFX/mu_lib -I$MUGFX/mui/include -I$MUGFX/mui/src -I$MUGFX/third_party/kb -Ithird_party/miniaudio"
 LDFLAGS="-Wl,--no-undefined -Wl,--fatal-warnings"
 
 rm -rf "$OUT/lib" "$OUT/assets" build/obj_apk
@@ -80,12 +80,15 @@ for ABI in $ABIS; do
     mkdir -p "$OBJ" "$OUT/lib/$ABI"
 
     SRCS="src/main.c \
+             src/audio.c \
+             src/audio_impl.c \
              $MUGFX/mobile/vk_mobile.c \
              $MUGFX/mobile/fg_mobile.c \
              $MUGFX/mobile/optional/android_app.c \
              $MUGFX/mobile/optional/fallback_screen.c \
              $MUGFX/mobile/optional/pipeline_cache_file.c \
              $MUGFX/mu_lib/mu/mu_offset_allocator.c"
+    for f in "$MUGFX"/mui/src/mui_*.c; do SRCS="$SRCS $f"; done
     if [ "$DEBUG" = 1 ]; then
         SRCS="$SRCS $MUGFX/mobile/optional/diagnostics.c"
     fi
@@ -101,6 +104,8 @@ done
 
 echo "== 4/5 assets + package"
 cp art/atlas.png art/atlas.txt art/paper.png art/font.png art/font.txt "$OUT/assets/art/"
+mkdir -p "$OUT/assets/font"
+cp third_party/fonts/AdwaitaSans-Regular.ttf "$OUT/assets/font/AdwaitaSans.ttf"
 rm -rf "$OUT/res_zip"
 mkdir -p "$OUT/res_zip"
 "$BT/aapt2" compile --dir res -o "$OUT/res_zip/res.zip"
