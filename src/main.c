@@ -27,6 +27,7 @@
 #include "mu/mu_atlas.h"
 #include "mu/mu_pcg.h"
 #include "mu/mu_perf.h"
+#include "mu/mu_net.h"
 
 #include "android_app.h"
 #include "pipeline_cache_file.h"
@@ -43,6 +44,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #define TAG "bounceup"
 
@@ -78,6 +82,7 @@
 #define CAP_FLOATS      24u
 #define CAP_CAGES       8u
 #define CAP_BIRDS       8u
+#define CAP_TOWERS      10u
 #define BIRD_COLOR_COUNT 24u
 
 #define MAX_LIVES_BASE  3
@@ -85,11 +90,21 @@
 #define TRAIL_LEN       14u
 #define MAX_HIGHSCORES  5u
 
+/* LAN race (mu_net): game packet types live above MU_NET_PKT_GAME_MIN. */
+#define NET_PKT_SNAPSHOT 128u
+#define NET_PKT_STATE    129u
+#define NET_PKT_START    130u
+#define NET_PKT_READY    131u
+#define NET_MAX_REMOTES  7u
+#define NET_SNAPSHOT_PERIOD_TICKS 12u /* 120 Hz sim / 12 = 10 Hz snapshots */
+
 #define MAX_SPRITE_VERTS 16384u
 #define MAX_QUAD_INDICES ((MAX_SPRITE_VERTS / 4u) * 6u)
 #define MAX_BLOB_VERTS   1024u
 
 #define SAVE_MAGIC      0x424F5532u
+#define SEASON_COUNT    21
+#define NIGHT_THEME     20
 
 /* ============================================================
  * GPU ABI STRUCTS (matches shaders/bounce.slang)
@@ -106,6 +121,10 @@ typedef struct MU_ALIGN(16) FrameData {
     float view[4];      /* x: world_w, y: world_h, z: cam_y, w: shake_y */
     float screen[4];    /* x: sw, y: sh, z: scale, w: flash */
     float season_fx[4]; /* x: petal_vis, y: snow_vis, z: monsoon_vis, w: warm_mote_vis */
+    float sky_top_ok[4]; /* sky_top/mid/hor pre-converted to Oklab (see bounce.slang) */
+    float sky_mid_ok[4];
+    float sky_hor_ok[4];
+    float night[4];      /* x: night mask 0..1 (Midnight Garden) */
 } FrameData;
 
 typedef struct MU_ALIGN(16) SpriteVert {
@@ -132,7 +151,7 @@ PUSH(BouncePush,
     uint32_t u3;
 );
 
-MU_STATIC_ASSERT(sizeof(FrameData)  == 10u * 16u, "FrameData ABI mismatch");
+MU_STATIC_ASSERT(sizeof(FrameData)  == 14u * 16u, "FrameData ABI mismatch");
 MU_STATIC_ASSERT(sizeof(SpriteVert) == 4u * 16u, "SpriteVert ABI mismatch");
 MU_STATIC_ASSERT(sizeof(BlobVert)   == 4u * 16u, "BlobVert ABI mismatch");
 
@@ -233,6 +252,13 @@ typedef enum SpriteId {
     SPR_PLAT_UNDERWATER_B,
     SPR_PLAT_COTTON_A,
     SPR_PLAT_COTTON_B,
+    SPR_PLAT_NOCTURNE_A,
+    SPR_PLAT_NOCTURNE_B,
+    SPR_NIGHT_TOWER_A,
+    SPR_NIGHT_TOWER_B,
+    SPR_NIGHT_LAMP,
+    SPR_NIGHT_FIREFLY,
+    SPR_NIGHT_PETAL,
     SPR_PLAT_PHASE,
     SPR_PLAT_PHASE_GHOST,
     SPR_PLAT_ELEV,
@@ -477,7 +503,9 @@ typedef enum GameMode {
     MODE_START = 0,
     MODE_PLAYING,
     MODE_PAUSED,
-    MODE_GAMEOVER
+    MODE_GAMEOVER,
+    MODE_NET_LOBBY,
+    MODE_NET_COUNTDOWN
 } GameMode;
 
 /* Shared dense SoA header view (passed as explicit non-aliasing column slices) */
@@ -690,6 +718,8 @@ typedef struct HighScore {
 #define SAVE_FLAG_TUTORIAL_DONE (1u << 2)
 #define SAVE_FLAG_BTN_CTRL (1u << 3)
 #define SAVE_FLAG_JUMP_HELPER (1u << 4)
+#define SAVE_FLAG_NO_PETALS (1u << 5)
+#define SAVE_FLAG_HAS_START_SEASON (1u << 6)
 
 typedef struct SaveTotals {
     mu_bignum score;   /* lifetime journey score */
@@ -717,7 +747,8 @@ typedef struct SaveData {
     uint8_t   char_eq;                  /* equipped CharId */
     uint8_t   max_lives_up;             /* 0..3 -> max lives = 3..6 */
     uint8_t   btn_opacity;              /* 20..90% (0 defaults to 50) */
-    uint8_t   pad[6];
+    uint8_t   start_season;             /* 0..20, biome at the start of a run */
+    uint8_t   pad[5];
     uint64_t  char_owned_mask;          /* 52 bits for 52 characters */
     uint32_t  cos_owned_bits[4];        /* 128 bits for 104 cosmetics */
     uint8_t   gen_equipped[COS_SLOT_COUNT]; /* 0 = none, 1..104 = cos_idx + 1 */
@@ -735,6 +766,18 @@ typedef struct BirdTable {
     uint32_t           count;
 } BirdTable;
 
+/* Purely decorative midnight skyline. Towers live behind the playfield and
+   scroll with the world; each one carries a warm lantern head drawn additively. */
+typedef struct TowerTable {
+    MU_ALIGN(16) float x[CAP_TOWERS];      /* center x */
+    MU_ALIGN(16) float y[CAP_TOWERS];      /* base y (anchor bottom) */
+    MU_ALIGN(16) float w[CAP_TOWERS];
+    MU_ALIGN(16) float h[CAP_TOWERS];
+    uint8_t            variant[CAP_TOWERS]; /* 0/1 art, high bit = mirrored */
+    uint32_t           count;
+    uint32_t           next;               /* ring insert slot */
+} TowerTable;
+
 /* Stable color per cage position: the preview seen in the cage is the bird
    that flies out when it is freed. */
 static uint8_t bird_variant_for(float x, float y) {
@@ -749,6 +792,25 @@ static uint8_t bird_variant_for(float x, float y) {
 typedef struct Rect {
     float x, y, w, h;
 } Rect;
+
+/* One opponent in a LAN race: latest two snapshots + interp timestamps.
+ * Dense array in GameWorld; membership (i < remote_count) is existence. */
+typedef struct RemotePlayer {
+    uint32_t id;
+    float    bx, by, vx, vy;
+    float    prev_bx, prev_by;
+    float    height_m;
+    int32_t  score;
+    uint32_t last_tick;
+    uint64_t last_recv_ms;
+    uint64_t prev_recv_ms;
+    uint8_t  alive;
+    uint8_t  lives;
+    uint8_t  char_eq;
+    uint8_t  tint;
+    uint8_t  ready;
+    uint8_t  has_pos;
+} RemotePlayer;
 
 typedef struct GameWorld {
     GameMode mode;
@@ -888,6 +950,7 @@ typedef struct GameWorld {
     PowerupTable notes_up;
     PowerupTable notes_down;
     BirdTable    birds;
+    TowerTable   towers;
 
     PuffTable    puffs;
     SparkTable   sparks;
@@ -895,8 +958,33 @@ typedef struct GameWorld {
     RingTable    rings;
     FloatTable   floats;
 
-    mu_pcg32 rng;
+    mu_pcg32 rng;     /* sim RNG: level generation + gameplay events only.
+                         Same seed + same tick count => same level on both
+                         phones. Cosmetics must never draw from this. */
+    mu_pcg32 fx_rng;  /* cosmetic RNG: particles, blink, shake. */
     SaveData save;
+
+    /* LAN race state (mu_net). Preserved across world_reset_seeded so the
+       lobby connection survives run (re)starts; cleared by net_stop. */
+    mu_net   net;
+    uint8_t  net_active;
+    uint8_t  net_result;      /* 0 undecided, 1 win, 2 lose */
+    uint8_t  net_winner_id;   /* peer id of race winner, 0xFF = undecided */
+    uint8_t  net_end_reason;  /* 1 target, 2 opponent died, 3 opponent left,
+                                 4 you died, 5 opponent reached target */
+    uint32_t net_tick;
+    int32_t  net_target_m;        /* distance limit in alt-m; 0 = limitless */
+    int32_t  net_limit_time_s;    /* time limit in seconds; 0 = limitless */
+    int32_t  net_limit_dist_m;    /* host lobby setting for distance limit */
+    float    net_race_t;          /* seconds elapsed in the current race */
+    uint32_t net_local_ip;
+    uint64_t net_now_ms;
+    uint64_t run_seed;
+    uint32_t run_counter;
+    float    countdown_t;
+    RemotePlayer remotes[NET_MAX_REMOTES];
+    uint32_t remote_count;
+    char     net_status[64];
 
 #ifdef MUGFX_DIAGNOSTICS
     bool     dbg_open;
@@ -930,6 +1018,7 @@ typedef struct GpuRes {
 MU_INLINE bool save_muted(const SaveData *sd) { return (sd->flags & SAVE_FLAG_MUTED) != 0u; }
 MU_INLINE bool save_wrap(const SaveData *sd)  { return (sd->flags & SAVE_FLAG_NO_WRAP) == 0u; }
 MU_INLINE bool save_tutorial_done(const SaveData *sd) { return (sd->flags & SAVE_FLAG_TUTORIAL_DONE) != 0u; }
+MU_INLINE bool save_petals(const SaveData *sd) { return (sd->flags & SAVE_FLAG_NO_PETALS) == 0u; }
 
 MU_INLINE float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 MU_INLINE float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -940,6 +1029,12 @@ MU_INLINE bool pt_in_rect(float x, float y, Rect r) {
 
 MU_INLINE float rng_f(GameWorld *w) {
     return (float)(mu_pcg32_next_u32(&w->rng) & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+/* Cosmetic draws (particles/blink/shake) use fx_rng so particle counts can
+ * never perturb the shared sim sequence between two LAN phones. */
+MU_INLINE float rng_fx(GameWorld *w) {
+    return (float)(mu_pcg32_next_u32(&w->fx_rng) & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 
 MU_INLINE void add_shake(GameWorld *w, float amt) {
@@ -972,6 +1067,12 @@ MU_INLINE PickupCols cols_power(PowerupTable *p) { return (PickupCols){ p->x, p-
     (KinPartCols){ (tbl)->x, (tbl)->y, (tbl)->vx, (tbl)->vy, (tbl)->rot, (tbl)->vrot, \
                    (tbl)->life, (tbl)->inv_max_life, (tbl)->size, (tbl)->gravity,      \
                    (tbl)->r, (tbl)->g, (tbl)->b, (tbl)->a, (tbl)->variant, &(tbl)->count, (cap_val) }
+
+static int g_start_season = 0;
+
+MU_INLINE int save_start_season(const SaveData *sd) {
+    return (sd->start_season < SEASON_COUNT) ? (int)sd->start_season : 0;
+}
 
 static void save_sanitize_totals(SaveTotals *t) {
     mu_bignum_sanitize(&t->score);
@@ -1016,6 +1117,9 @@ static void save_load(struct android_app *native, SaveData *sd) {
     if (sd->char_eq >= CHAR_COUNT || !(sd->char_owned_mask & (1ull << sd->char_eq))) sd->char_eq = 0;
     if (sd->max_lives_up > 3u) sd->max_lives_up = 3u;
     if (sd->btn_opacity < 20u || sd->btn_opacity > 90u) sd->btn_opacity = 50u;
+    if (!(sd->flags & SAVE_FLAG_HAS_START_SEASON) || sd->start_season >= SEASON_COUNT)
+        sd->start_season = 0u;
+    g_start_season = (int)sd->start_season;
     for (uint32_t s = 0; s < COS_SLOT_COUNT; s++) {
         uint8_t ge = sd->gen_equipped[s];
         if (ge > GEN_COS_COUNT) sd->gen_equipped[s] = 0u;
@@ -1290,6 +1394,13 @@ static bool load_assets(AndroidApp *app, Assets *as) {
         [SPR_PLAT_UNDERWATER_B] = "plat_underwater_b",
         [SPR_PLAT_COTTON_A]    = "plat_cotton_a",
         [SPR_PLAT_COTTON_B]    = "plat_cotton_b",
+        [SPR_PLAT_NOCTURNE_A]  = "plat_nocturne_a",
+        [SPR_PLAT_NOCTURNE_B]  = "plat_nocturne_b",
+        [SPR_NIGHT_TOWER_A]    = "night_tower_a",
+        [SPR_NIGHT_TOWER_B]    = "night_tower_b",
+        [SPR_NIGHT_LAMP]       = "night_lamp",
+        [SPR_NIGHT_FIREFLY]    = "night_firefly",
+        [SPR_NIGHT_PETAL]      = "night_petal",
         [SPR_PLAT_PHASE]       = "plat_phase",
         [SPR_PLAT_PHASE_GHOST] = "plat_phase_ghost",
         [SPR_PLAT_ELEV]        = "plat_elev",
@@ -1590,10 +1701,10 @@ static void spawn_kin_part(KinPartCols cols, GameWorld *w, float x, float y,
 static void spawn_burst(KinPartCols cols, GameWorld *w, float x, float y,
                         float r, float g, float b, int n, float speed, bool upward, bool is_puff) {
     for (int i = 0; i < n; i++) {
-        float ang  = upward ? (-MU_PI * (0.12f + 0.76f * rng_f(w))) : (rng_f(w) * 2*MU_PI);
-        float sp   = speed * (0.42f + 0.75f * rng_f(w));
-        float life = 0.32f + 0.36f * rng_f(w);
-        float sz   = is_puff ? (8.0f + 9.0f * rng_f(w)) : (5.0f + 7.0f * rng_f(w));
+        float ang  = upward ? (-MU_PI * (0.12f + 0.76f * rng_fx(w))) : (rng_fx(w) * 2*MU_PI);
+        float sp   = speed * (0.42f + 0.75f * rng_fx(w));
+        float life = 0.32f + 0.36f * rng_fx(w);
+        float sz   = is_puff ? (8.0f + 9.0f * rng_fx(w)) : (5.0f + 7.0f * rng_fx(w));
         spawn_kin_part(cols, w, x, y, cosf(ang) * sp, sinf(ang) * sp, sz, life, 720.0f, r, g, b, 0.95f, 0u);
     }
 }
@@ -1626,18 +1737,19 @@ static void spawn_float(GameWorld *w, float x, float y, const char *txt,
  * PROCEDURAL WORLD GENERATION (Guaranteed Winnable Main Path)
  * ============================================================ */
 
-/* 17 Cohesive Seasonal Biomes (altitude metres):
+/* 21 cohesive seasonal biomes (altitude metres):
    0 Spring Blossom, 1 Summer Meadow, 2 Rainy Petrichor, 3 Tropical Monsoon,
    4 Sunlit Desert, 5 Sunflower Meadow, 6 Bamboo Mist, 7 Lavender Provence,
    8 Coral Sea-Glass, 9 Autumn Harvest, 10 Lantern Market, 11 Crystal Cavern,
    12 Candy Cloudland, 13 Winter Frost, 14 Volcanic Ember, 15 Starlight Shrine,
-   15 Starlight Shrine, 16 Aurora Cosmos, 17 Candy World,
-   18 Underwater Bubbles, 19 Cotton Fluff (38.5k+, then cycles every 2.5k forever). */
-#define SEASON_COUNT 20
+   16 Aurora Cosmos, 17 Candy World, 18 Underwater Bubbles, 19 Cotton Fluff,
+   20 Midnight Garden (38.5k..41k, then the whole set cycles every 2.5k). */
+#define CYCLE_START_M 41000.0f
+#define CYCLE_STEP_M  2500.0f
 static const float THEME_BOUNDS[SEASON_COUNT - 1] = {
     1200.0f, 2600.0f, 4200.0f, 5800.0f, 7500.0f, 9200.0f, 11000.0f, 12800.0f,
     14600.0f, 16500.0f, 18500.0f, 20500.0f, 22500.0f, 24500.0f, 26500.0f, 28500.0f,
-    31000.0f, 33500.0f, 36000.0f
+    31000.0f, 33500.0f, 36000.0f, 38500.0f
 };
 static const char *const THEME_NAMES[SEASON_COUNT] = {
     "SPRING BLOSSOM", "SUMMER MEADOW", "RAINY PETRICHOR", "TROPICAL MONSOON",
@@ -1645,14 +1757,35 @@ static const char *const THEME_NAMES[SEASON_COUNT] = {
     "CORAL SEA-GLASS", "AUTUMN HARVEST", "LANTERN MARKET", "CRYSTAL CAVERN",
     "CANDY CLOUDLAND", "WINTER FROST", "VOLCANIC EMBER", "STARLIGHT SHRINE",
     "AURORA COSMOS", "CANDY WORLD", "UNDERWATER BUBBLES", "COTTON FLUFF",
+    "MIDNIGHT GARDEN",
 };
-static int theme_at_m(float alt_m) {
-    if (alt_m >= 38500.0f) {
-        return (int)((alt_m - 36000.0f) / 2500.0f) % SEASON_COUNT;
+#ifdef MUGFX_DIAGNOSTICS
+/* Developer shortcut: `setprop debug.bounce.theme 20` (relaunch the app) pins a
+   biome for art review without climbing to it. Read once; ignored in release. */
+static int dbg_theme_override(void) {
+    static int v = -2;
+    if (v == -2) {
+        char b[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.bounce.theme", b);
+        v = (b[0] != '\0') ? atoi(b) : -1;
+        if (v < 0 || v >= SEASON_COUNT) v = -1;
     }
-    int t = 0;
-    while (t < SEASON_COUNT - 1 && alt_m >= THEME_BOUNDS[t]) t++;
-    return t;
+    return v;
+}
+#endif
+static int theme_at_m(float alt_m) {
+#ifdef MUGFX_DIAGNOSTICS
+    int ov = dbg_theme_override();
+    if (ov >= 0) return ov;
+#endif
+    int t;
+    if (alt_m >= CYCLE_START_M) {
+        t = (int)((alt_m - CYCLE_START_M) / CYCLE_STEP_M) % SEASON_COUNT;
+    } else {
+        t = 0;
+        while (t < SEASON_COUNT - 1 && alt_m >= THEME_BOUNDS[t]) t++;
+    }
+    return (t + g_start_season) % SEASON_COUNT;
 }
 static int season_at(float height_px) { return theme_at_m(height_px * 0.1f); }
 
@@ -1663,12 +1796,34 @@ static int ascension_at_m(float alt_m) {
     return a > 24 ? 24 : a;
 }
 
+/* Lantern towers are cosmetic world props. They live behind every gameplay
+   sprite and reuse a ring buffer, so the draw path stays allocation-free. */
+static void spawn_night_tower(GameWorld *w, float base_y) {
+    TowerTable *t = &w->towers;
+    uint32_t i;
+    if (t->count < CAP_TOWERS) {
+        i = t->count++;
+    } else {
+        i = t->next;
+        t->next = (t->next + 1u) % CAP_TOWERS;
+    }
+    float side = (rng_fx(w) < 0.5f) ? 1.0f : -1.0f;
+    t->x[i] = (0.5f + side * (0.20f + 0.24f * rng_fx(w))) * LOGICAL_W;
+    t->y[i] = base_y + 70.0f + rng_fx(w) * 150.0f;
+    t->w[i] = 50.0f + rng_fx(w) * 36.0f;
+    t->h[i] = 170.0f + rng_fx(w) * 150.0f;
+    uint8_t v = (rng_fx(w) < 0.5f) ? 0u : 1u;
+    if (rng_fx(w) < 0.4f) v |= 0x80u; /* mirror so the skyline repeats less */
+    t->variant[i] = v;
+}
+
 static void spawn_next_platform(GameWorld *w) {
     float height = -w->next_plat_y;
     /* Stretched progression curve: 0..3000m onboarding/mastery, 3000..30000m+ deep climb. */
     float diff   = clampf(height / 30000.0f, 0.0f, 1.0f);
     float diff2  = clampf((height - 30000.0f) / 170000.0f, 0.0f, 1.0f);
     int   season = season_at(height);
+    if (season == NIGHT_THEME && rng_fx(w) < 0.38f) spawn_night_tower(w, w->next_plat_y);
     float gap    = 62.0f + diff * 42.0f + diff2 * 14.0f + rng_f(w) * (20.0f + diff * 14.0f);
     if (gap > 132.0f) gap = 132.0f;
     float pw     = fmaxf(54.0f - diff2 * 6.0f, 92.0f - diff * 30.0f);
@@ -1728,7 +1883,9 @@ static void spawn_next_platform(GameWorld *w) {
             } else if (season == 2 && rng_f(w) < 0.08f) {
                 variant = 46; /* Rare rainbow bridge in Rainy Petrichor */
             } else {
-                int base_v = (season >= 17) ? (48 + (season - 17) * 2) : (10 + season * 2);
+                int base_v = (season >= NIGHT_THEME) ? 56
+                           : (season >= 17) ? (48 + (season - 17) * 2)
+                           : (10 + season * 2);
                 variant = base_v + (rng_f(w) < 0.40f ? 1 : 0);
             }
         }
@@ -1857,7 +2014,7 @@ static void spawn_next_platform(GameWorld *w) {
     w->next_plat_y -= gap;
 }
 
-static void world_reset(GameWorld *w, bool start_playing) {
+static void world_reset_seeded(GameWorld *w, bool start_playing, uint64_t seed) {
     w->solid.count = 0; w->moving.count = 0; w->spring.count = 0; w->crumble.count = 0;
     w->elev.count = 0; w->flip.count = 0; w->hazards.count = 0;
     w->gems.count  = 0; w->chilis.count = 0; w->shields.count = 0; w->hearts.count = 0;
@@ -1865,6 +2022,7 @@ static void world_reset(GameWorld *w, bool start_playing) {
     w->chests.count = 0; w->portals.count = 0; w->moons.count = 0; w->giants.count = 0;
     w->cages.count = 0; w->umbrellas.count = 0; w->clovers.count = 0;
     w->notes_up.count = 0; w->notes_down.count = 0; w->birds.count = 0;
+    w->towers.count = 0; w->towers.next = 0;
     w->puffs.count = 0; w->sparks.count = 0; w->shards.count = 0; w->rings.count = 0;
     w->floats.count = 0;
 
@@ -1901,6 +2059,17 @@ static void world_reset(GameWorld *w, bool start_playing) {
     w->btn_l_down = false; w->btn_r_down = false;
     w->tut_open = false;
 
+    /* Seed streams before any platform generation below. seed==0 is the
+       offline path (fresh random run); LAN passes the host's seed so every
+       phone generates the identical level. Net/lobby state is untouched. */
+    if (seed == 0u) {
+        w->run_seed = mu_time_now() ^ ((uint64_t)(++w->run_counter + 0x9E3779B9u) << 32) ^ 0xD1B54A32D192ED03ULL;
+    } else {
+        w->run_seed = seed;
+    }
+    mu_pcg32_init(&w->rng, w->run_seed, 0xB0DCAFE1ULL);
+    mu_pcg32_init(&w->fx_rng, mu_time_now() ^ (w->run_seed + 0x2545F4914F6CDD1DULL), 0x51AB33ULL);
+
     float start_y = start_playing ? -92.0f : (-w->logical_h * 0.65f);
     add_solid(w, LOGICAL_W * 0.5f - 62.0f, start_y, 124.0f);
     w->bx = LOGICAL_W * 0.5f;
@@ -1918,6 +2087,10 @@ static void world_reset(GameWorld *w, bool start_playing) {
         spawn_next_platform(w);
     }
     w->mode = start_playing ? MODE_PLAYING : MODE_START;
+}
+
+static void world_reset(GameWorld *w, bool start_playing) {
+    world_reset_seeded(w, start_playing, 0u);
 }
 
 /* ============================================================
@@ -1978,7 +2151,7 @@ static void apply_common_landing(GameWorld *w, AudioSys *au, PlatCols cols, uint
         } else {
             w->vy = SPRING_VY;
             w->squash_x = 1.56f; w->squash_y = 0.48f;
-            w->sprout_ang_v += (rng_f(w) - 0.5f) * 14.0f;
+            w->sprout_ang_v += (rng_fx(w) - 0.5f) * 14.0f;
             w->happy_t = 0.72f;
             add_shake(w, 8.5f);
             w->flash = fmaxf(w->flash, 0.08f);
@@ -2193,8 +2366,8 @@ static void step_fx(GameWorld *w, float dt) {
 
     if (w->shake_mag > 0.0f) {
         w->shake_mag = fmaxf(0.0f, w->shake_mag - dt * 38.0f);
-        w->shake_x = (rng_f(w) * 2.0f - 1.0f) * w->shake_mag;
-        w->shake_y = (rng_f(w) * 2.0f - 1.0f) * w->shake_mag;
+        w->shake_x = (rng_fx(w) * 2.0f - 1.0f) * w->shake_mag;
+        w->shake_y = (rng_fx(w) * 2.0f - 1.0f) * w->shake_mag;
     } else {
         w->shake_x = w->shake_y = 0.0f;
     }
@@ -2220,9 +2393,9 @@ static void trigger_wall_bonk(GameWorld *w, AudioSys *au, float wall_x, float in
     w->squash_y = fmaxf(w->squash_y, 1.16f);
     add_shake(w, 0.85f);
     for (int k = 0; k < 3; k++) {
-        spawn_kin_part(KIN_COLS(&w->puffs, CAP_PUFFS), w, wall_x, w->by + (rng_f(w) - 0.5f) * 10.0f,
-                       in_dir * (35.0f + 65.0f * rng_f(w)), -35.0f - 55.0f * rng_f(w),
-                       8.0f + 4.0f * rng_f(w), 0.24f, 0.0f, 0.96f, 0.95f, 0.90f, 0.72f, 0u);
+        spawn_kin_part(KIN_COLS(&w->puffs, CAP_PUFFS), w, wall_x, w->by + (rng_fx(w) - 0.5f) * 10.0f,
+                       in_dir * (35.0f + 65.0f * rng_fx(w)), -35.0f - 55.0f * rng_fx(w),
+                       8.0f + 4.0f * rng_fx(w), 0.24f, 0.0f, 0.96f, 0.95f, 0.90f, 0.72f, 0u);
     }
     audio_play(au, SND_BONK, 1.0f);
 }
@@ -2275,7 +2448,7 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
     if (w->shield_t > 0.0f)     w->shield_t = fmaxf(0.0f, w->shield_t - dt);
     if (w->life_invuln_t > 0.0f) w->life_invuln_t = fmaxf(0.0f, w->life_invuln_t - dt);
     w->blink_t -= dt;
-    if (w->blink_t < -0.11f) w->blink_t = 2.4f + 2.6f * rng_f(w);
+    if (w->blink_t < -0.11f) w->blink_t = 2.4f + 2.6f * rng_fx(w);
 
     bool wrap_on = save_wrap(&w->save);
     float steer_rate = (w->frost_t > 0.0f) ? 7.5f : 15.0f;
@@ -2314,10 +2487,10 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
         if (w->angry_fx_t >= 0.038f) {
             w->angry_fx_t = 0.0f;
             spawn_kin_part(KIN_COLS(&w->sparks, CAP_SPARKS), w,
-                           w->bx + (rng_f(w) - 0.5f) * 20.0f, w->by + 10.0f + rng_f(w) * 8.0f,
-                           (rng_f(w) - 0.5f) * 80.0f, 90.0f + rng_f(w) * 110.0f,
-                           7.0f + rng_f(w) * 5.0f, 0.34f, 0.0f,
-                           1.0f, 0.48f + 0.38f * rng_f(w), 0.24f, 0.92f, 0u);
+                           w->bx + (rng_fx(w) - 0.5f) * 20.0f, w->by + 10.0f + rng_fx(w) * 8.0f,
+                           (rng_fx(w) - 0.5f) * 80.0f, 90.0f + rng_fx(w) * 110.0f,
+                           7.0f + rng_fx(w) * 5.0f, 0.34f, 0.0f,
+                           1.0f, 0.48f + 0.38f * rng_fx(w), 0.24f, 0.92f, 0u);
         }
     } else {
         float g_scale = (w->moon_t > 0.0f ? 0.75f : 1.0f);
@@ -2357,9 +2530,9 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             float sg = (w->combo >= 10) ? 0.92f : 0.82f;
             float sb = (w->combo >= 10) ? 0.56f : 0.40f;
             spawn_kin_part(KIN_COLS(&w->sparks, CAP_SPARKS), w,
-                           w->bx + (rng_f(w) - 0.5f) * 18.0f, w->by + 8.0f + (rng_f(w) - 0.5f) * 8.0f,
-                           (rng_f(w) - 0.5f) * 46.0f, 38.0f + rng_f(w) * 48.0f,
-                           6.0f + rng_f(w) * 4.5f, 0.36f, 0.0f, 1.0f, sg, sb, 0.85f, 0u);
+                           w->bx + (rng_fx(w) - 0.5f) * 18.0f, w->by + 8.0f + (rng_fx(w) - 0.5f) * 8.0f,
+                           (rng_fx(w) - 0.5f) * 46.0f, 38.0f + rng_fx(w) * 48.0f,
+                           6.0f + rng_fx(w) * 4.5f, 0.36f, 0.0f, 1.0f, sg, sb, 0.85f, 0u);
         }
     } else {
         w->streak_spark_t = 0.0f;
@@ -2401,8 +2574,8 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             w->wind_t = 0.28f;
             audio_play(au, SND_WIND, clampf((-w->vy - 1000.0f) / 600.0f, 0.0f, 1.0f));
             spawn_kin_part(KIN_COLS(&w->sparks, CAP_SPARKS), w,
-                           w->bx + (rng_f(w) - 0.5f) * 34.0f, w->by + 16.0f,
-                           -w->vx * 0.15f, 260.0f + rng_f(w) * 120.0f,
+                           w->bx + (rng_fx(w) - 0.5f) * 34.0f, w->by + 16.0f,
+                           -w->vx * 0.15f, 260.0f + rng_fx(w) * 120.0f,
                            11.0f, 0.30f, 0.0f, 1.0f, 0.97f, 0.88f, 0.75f, 0u);
         }
     }
@@ -2461,8 +2634,8 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
                 spawn_burst(KIN_COLS(&w->puffs, CAP_PUFFS), w, cx, cy, 0.92f, 0.72f, 0.62f, 10, 180.0f, true, true);
                 for (int k = 0; k < 4; k++) {
                     float sx = px + pw * (0.18f + 0.21f * (float)k);
-                    float svx = ((float)k - 1.5f) * 68.0f + (rng_f(w) - 0.5f) * 40.0f;
-                    float svy = -70.0f - rng_f(w) * 90.0f;
+                    float svx = ((float)k - 1.5f) * 68.0f + (rng_fx(w) - 0.5f) * 40.0f;
+                    float svy = -70.0f - rng_fx(w) * 90.0f;
                     spawn_kin_part(KIN_COLS(&w->shards, CAP_SHARDS), w, sx, cy + 5.0f, svx, svy,
                                    16.0f, 0.72f, 980.0f, 1, 1, 1, 1, (uint8_t)(k & 1));
                 }
@@ -2873,7 +3046,7 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             case 13:ar = 0.94f; ag = 0.98f; ab = 1.00f; vy0 =  48.0f; break; /* Winter snow */
             case 14:ar = 1.00f; ag = 0.55f; ab = 0.22f; vy0 = -65.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* Embers */
             case 17: { /* Candy World sugar sparkles */
-                float pick = rng_f(w);
+                float pick = rng_fx(w);
                 if (pick < 0.33f)      { ar = 1.00f; ag = 0.58f; ab = 0.82f; }
                 else if (pick < 0.66f) { ar = 0.54f; ag = 0.98f; ab = 0.88f; }
                 else                   { ar = 1.00f; ag = 0.94f; ab = 0.56f; }
@@ -2883,26 +3056,29 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             }
             case 18:ar = 0.72f; ag = 0.96f; ab = 1.00f; vy0 = -56.0f; break; /* Underwater rising bubbles */
             case 19:ar = 1.00f; ag = 0.97f; ab = 0.99f; vy0 = -16.0f; break; /* Cotton fluffy wisps */
+            case 20: /* Midnight Garden: fireflies are drawn as their own glowing
+                        sprites below, so no star-shaped ambient motes here. */
+                break;
             default:ar = 0.84f; ag = 0.92f; ab = 1.00f; vy0 = -28.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* Shrine/Cosmos */
         }
         bool from_top = (vy0 > 0.0f);
         float py2 = from_top ? (w->camera_y - 16.0f) : (w->camera_y + w->logical_h + 16.0f);
-        float vy_rnd = from_top ? (vy0 + rng_f(w) * 32.0f) : (vy0 - rng_f(w) * 36.0f);
-        float psz = (theme == 19) ? (7.5f + rng_f(w) * 6.0f) : (4.5f + rng_f(w) * 3.8f);
+        float vy_rnd = from_top ? (vy0 + rng_fx(w) * 32.0f) : (vy0 - rng_fx(w) * 36.0f);
+        float psz = (theme == 19) ? (7.5f + rng_fx(w) * 6.0f) : (4.5f + rng_fx(w) * 3.8f);
         spawn_kin_part(cols, w,
-                       rng_f(w) * LOGICAL_W, py2,
-                       (rng_f(w) - 0.5f) * 36.0f, vy_rnd,
+                       rng_fx(w) * LOGICAL_W, py2,
+                       (rng_fx(w) - 0.5f) * 36.0f, vy_rnd,
                        psz, (theme == 19) ? 2.8f : 2.1f, 0.0f, ar, ag, ab, 0.62f, 0u);
-        if (theme == 18 && rng_f(w) < 0.42f) {
-            float bx_b = 20.0f + rng_f(w) * (LOGICAL_W - 40.0f);
-            float by_b = w->camera_y + (0.25f + 0.65f * rng_f(w)) * w->logical_h;
-            spawn_ring(w, bx_b, by_b, 10.0f + rng_f(w) * 10.0f, 0.55f, 0.75f, 0.97f, 1.00f, 0.58f);
+        if (theme == 18 && rng_fx(w) < 0.42f) {
+            float bx_b = 20.0f + rng_fx(w) * (LOGICAL_W - 40.0f);
+            float by_b = w->camera_y + (0.25f + 0.65f * rng_fx(w)) * w->logical_h;
+            spawn_ring(w, bx_b, by_b, 10.0f + rng_fx(w) * 10.0f, 0.55f, 0.75f, 0.97f, 1.00f, 0.58f);
         }
         /* Rainy Season: occasional visible raindrop splashing onto a water/lilypad tile! */
-        if (theme == 2 && w->solid.count > 0u && rng_f(w) < 0.45f) {
-            uint32_t pi = (uint32_t)(rng_f(w) * (float)w->solid.count);
+        if (theme == 2 && w->solid.count > 0u && rng_fx(w) < 0.45f) {
+            uint32_t pi = (uint32_t)(rng_fx(w) * (float)w->solid.count);
             if (pi < w->solid.count) {
-                float sx = w->solid.x[pi] + (0.15f + 0.70f * rng_f(w)) * w->solid.w[pi];
+                float sx = w->solid.x[pi] + (0.15f + 0.70f * rng_fx(w)) * w->solid.w[pi];
                 float sy = w->solid.y[pi] + w->solid.dip[pi] - 2.0f;
                 spawn_ring(w, sx, sy, 14.0f, 0.34f, 0.72f, 0.96f, 1.0f, 0.75f);
             }
@@ -3317,6 +3493,312 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
     step_fx(w, dt);
 }
 
+/* ============================================================
+ * LAN RACE (mu_net): seed-synced ghost racing for 2..8 players.
+ * The host owns the lobby only; every phone simulates its own run
+ * locally (same seed => same level) and streams 10 Hz snapshots.
+ * The host relays snapshots/state between guests (star topology).
+ * Limits are host-set at race start (distance and/or time, both
+ * optional; limitless by default): reaching a limit ends the race for
+ * everyone (distance: first there wins; time: highest wins), a player
+ * who runs out of lives is eliminated, and in a limitless race the
+ * last player still climbing wins.
+ * ============================================================ */
+
+static RemotePlayer *net_remote_get(GameWorld *w, uint32_t id, bool create)
+{
+    uint32_t i;
+    for (i = 0; i < w->remote_count; ++i) {
+        if (w->remotes[i].id == id)
+            return &w->remotes[i];
+    }
+    if (!create || w->remote_count >= NET_MAX_REMOTES)
+        return NULL;
+    i = w->remote_count++;
+    memset(&w->remotes[i], 0, sizeof(w->remotes[i]));
+    w->remotes[i].id = id;
+    w->remotes[i].alive = 1u;
+    return &w->remotes[i];
+}
+
+static void net_remote_remove(GameWorld *w, uint32_t id)
+{
+    uint32_t i;
+    for (i = 0; i < w->remote_count; ++i) {
+        if (w->remotes[i].id == id) {
+            w->remotes[i] = w->remotes[w->remote_count - 1u];
+            w->remote_count--;
+            return;
+        }
+    }
+}
+
+/* Opponents still in this race: have sent a snapshot and not died. */
+static uint32_t net_alive_remote_count(GameWorld *w)
+{
+    uint32_t i, n = 0;
+    for (i = 0; i < w->remote_count; ++i)
+        n += (w->remotes[i].has_pos && w->remotes[i].alive) ? 1u : 0u;
+    return n;
+}
+
+/* Snapshot payload (26 bytes, all little-endian):
+ * tick u32, height_cm s32, bx_mm u16, by_mm s32, vx10 s16, vy10 s16,
+ * score u32, flags u8 (bit0 alive), lives u8, char_eq u8, tint u8. */
+#define NET_SNAPSHOT_BYTES 26u
+
+static void net_send_snapshot(GameWorld *w)
+{
+    uint8_t pl[NET_SNAPSHOT_BYTES];
+    if (!w->net_active || w->mode != MODE_PLAYING)
+        return;
+    mu_net__put_u32_le(pl + 0, w->net_tick);
+    mu_net__put_u32_le(pl + 4, (uint32_t)(int32_t)(w->max_height * 10.0f));
+    mu_net__put_u16_le(pl + 8, (uint16_t)(w->bx * 10.0f));
+    mu_net__put_u32_le(pl + 10, (uint32_t)(int32_t)(w->by * 10.0f));
+    mu_net__put_u16_le(pl + 14, (uint16_t)(int16_t)(w->vx * 10.0f));
+    mu_net__put_u16_le(pl + 16, (uint16_t)(int16_t)(w->vy * 10.0f));
+    mu_net__put_u32_le(pl + 18, (uint32_t)w->score);
+    pl[22] = 1u; /* alive */
+    pl[23] = (uint8_t)w->lives;
+    pl[24] = w->save.char_eq;
+    pl[25] = w->save.mochi_tint;
+    mu_net_send_udp_all(&w->net, NET_PKT_SNAPSHOT, pl, sizeof(pl));
+}
+
+/* State payload (10 bytes): flags u8 (bit0 dead, bit1 reached target),
+ * winner_id u8, score u32, height_cm u32. Reliable (TCP). */
+static void net_send_state(GameWorld *w, uint8_t flags, uint8_t winner_id)
+{
+    uint8_t pl[10];
+    pl[0] = flags;
+    pl[1] = winner_id;
+    mu_net__put_u32_le(pl + 2, (uint32_t)w->score);
+    mu_net__put_u32_le(pl + 6, (uint32_t)(int32_t)(w->max_height * 10.0f));
+    mu_net_send_tcp_all(&w->net, NET_PKT_STATE, pl, sizeof(pl));
+}
+
+/* Host forwards one packet to every peer except the sender. */
+static void net_relay(GameWorld *w, uint32_t except_id, uint8_t type,
+                      const uint8_t *payload, uint32_t len, bool udp)
+{
+    uint32_t i;
+    if (w->net.role != MU_NET_ROLE_HOST)
+        return;
+    for (i = 0; i < mu_net_peer_count(&w->net); ++i) {
+        uint32_t pid = mu_net_peer_id_at(&w->net, i);
+        if (pid == except_id)
+            continue;
+        if (udp)
+            mu_net_send_udp(&w->net, pid, type, payload, len);
+        else
+            mu_net_send_tcp(&w->net, pid, type, payload, len);
+    }
+}
+
+/* End *this device's* race: commit the run like a game-over and tell the
+ * room (except when we lost because someone else reached the target --
+ * the host already relays that winner state to everyone). */
+static void net_finish_run(GameWorld *w, AudioSys *au, struct android_app *native,
+                           uint8_t result, uint8_t reason, uint8_t winner_id)
+{
+    if (!w->net_active || w->net_result)
+        return;
+    w->net_result = result;
+    w->net_end_reason = reason;
+    w->net_winner_id = winner_id;
+    if (w->mode != MODE_GAMEOVER) {
+        w->mode = MODE_GAMEOVER;
+        w->gameover_t = 0.0f;
+        w->display_score = 0.0f;
+        save_record_score(native, &w->save, w->score,
+                          (int32_t)(w->max_height / 10.0f), &w->is_new_best);
+        cosmetic_commit_run(w, native);
+        audio_play(au, result == 1u ? SND_STREAK : SND_DIE, 1.2f);
+    }
+    /* Only two outcomes are announced: our own elimination (reason 4,
+       flags=dead) and our win by reaching a limit (reasons 1/6,
+       flags=finished). Losses decided by someone else's STATE, and
+       wins because everyone else already fell, send nothing. */
+    if (reason == 4u) {
+        net_send_state(w, 1u, winner_id);
+    } else if (result == 1u && (reason == 1u || reason == 6u)) {
+        net_send_state(w, 2u, winner_id);
+    }
+}
+
+static void net_start_local_race(GameWorld *w, uint64_t seed, int32_t target_m, int32_t time_limit_s)
+{
+    uint32_t i;
+    for (i = 0; i < w->remote_count; ++i) {
+        w->remotes[i].has_pos = 0u;
+        w->remotes[i].alive = 1u;
+        w->remotes[i].score = 0;
+        w->remotes[i].height_m = 0.0f;
+        w->remotes[i].last_tick = 0;
+    }
+    world_reset_seeded(w, true, seed);
+    w->net_target_m = target_m;
+    w->net_limit_time_s = time_limit_s;
+    w->net_race_t = 0.0f;
+    w->net_active = 1u;
+    w->net_result = 0u;
+    w->net_end_reason = 0u;
+    w->net_winner_id = 0xFFu;
+    w->net_tick = 0;
+    w->countdown_t = 3.0f;
+    w->mode = MODE_NET_COUNTDOWN;
+}
+
+static void net_stop(GameWorld *w)
+{
+    mu_net_close(&w->net);
+    w->net_active = 0u;
+    w->net_result = 0u;
+    w->net_end_reason = 0u;
+    w->net_winner_id = 0xFFu;
+    w->remote_count = 0;
+    w->net_status[0] = '\0';
+}
+
+/* Per-frame network pump: poll sockets, drain the inbox, update remotes. */
+static void net_pump(GameWorld *w, AudioSys *au, struct android_app *native)
+{
+    mu_net_packet pkt;
+    if (w->net.role == MU_NET_ROLE_OFF)
+        return;
+    w->net_now_ms = mu_net_now_ms();
+    mu_net_poll(&w->net, w->net_now_ms);
+    while (mu_net_pop(&w->net, &pkt)) {
+        switch (pkt.type) {
+        case MU_NET_PKT_HOST_FOUND:
+            if (w->net.role == MU_NET_ROLE_SCAN)
+                snprintf(w->net_status, sizeof(w->net_status), "TAP A GAME TO JOIN");
+            break;
+        case MU_NET_PKT_PEER_JOINED: {
+            if (w->net.role == MU_NET_ROLE_HOST) {
+                net_remote_get(w, pkt.peer, true);
+                snprintf(w->net_status, sizeof(w->net_status),
+                         "%u PLAYERS CONNECTED", (unsigned)(w->remote_count + 1u));
+            }
+            break;
+        }
+        case MU_NET_PKT_PEER_LEFT: {
+            net_remote_remove(w, pkt.peer);
+            if (w->net_active && !w->net_result && w->mode == MODE_PLAYING &&
+                net_alive_remote_count(w) == 0u) {
+                net_finish_run(w, au, native, 1u, 3u, w->net.local_id);
+            } else if (w->mode == MODE_NET_LOBBY && w->net.role == MU_NET_ROLE_HOST) {
+                snprintf(w->net_status, sizeof(w->net_status),
+                         "%u PLAYERS CONNECTED", (unsigned)(w->remote_count + 1u));
+            }
+            break;
+        }
+        case MU_NET_PKT_CONNECT_FAILED:
+            snprintf(w->net_status, sizeof(w->net_status), "CONNECT FAILED - CHECK WI-FI");
+            break;
+        case MU_NET_PKT_WELCOME: {
+            if (w->net.role == MU_NET_ROLE_GUEST) {
+                uint8_t ready[2];
+                net_remote_get(w, 0u, true);
+                ready[0] = w->save.char_eq;
+                ready[1] = w->save.mochi_tint;
+                mu_net_send_tcp(&w->net, 0u, NET_PKT_READY, ready, sizeof(ready));
+                snprintf(w->net_status, sizeof(w->net_status), "CONNECTED - WAITING FOR HOST");
+            }
+            break;
+        }
+        case NET_PKT_READY: {
+            RemotePlayer *r = net_remote_get(w, pkt.peer, true);
+            if (r && pkt.len >= 2u) {
+                r->ready = 1u;
+                r->char_eq = pkt.payload[0];
+                r->tint = pkt.payload[1];
+            }
+            if (w->net.role == MU_NET_ROLE_HOST)
+                snprintf(w->net_status, sizeof(w->net_status),
+                         "%u PLAYERS - TAP START RACE", (unsigned)(w->remote_count + 1u));
+            break;
+        }
+        case NET_PKT_START: {
+            if ((w->mode == MODE_NET_LOBBY || w->mode == MODE_NET_COUNTDOWN) && pkt.len >= 16u) {
+                uint64_t seed = (uint64_t)mu_net__get_u32_le(pkt.payload) |
+                                ((uint64_t)mu_net__get_u32_le(pkt.payload + 4) << 32);
+                int32_t target = (int32_t)mu_net__get_u32_le(pkt.payload + 8);
+                int32_t time_limit_s = pkt.len >= 20u
+                    ? (int32_t)mu_net__get_u32_le(pkt.payload + 16) : 0;
+                net_start_local_race(w, seed, target, time_limit_s);
+            }
+            break;
+        }
+        case NET_PKT_SNAPSHOT: {
+            RemotePlayer *r;
+            uint32_t tick;
+            if (pkt.peer == w->net.local_id)
+                break;
+            if (w->net.role == MU_NET_ROLE_HOST)
+                net_relay(w, pkt.peer, NET_PKT_SNAPSHOT, pkt.payload, pkt.len, true);
+            if (pkt.len < NET_SNAPSHOT_BYTES)
+                break;
+            r = net_remote_get(w, pkt.peer, true);
+            if (!r)
+                break;
+            tick = mu_net__get_u32_le(pkt.payload);
+            if (r->has_pos && tick <= r->last_tick)
+                break; /* stale/out-of-order UDP datagram */
+            {
+                uint8_t was_alive = r->alive;
+                r->prev_bx = r->bx;
+                r->prev_by = r->by;
+                r->prev_recv_ms = r->last_recv_ms;
+                r->bx = mu_net__get_u16_le(pkt.payload + 8) / 10.0f;
+                r->by = (int32_t)mu_net__get_u32_le(pkt.payload + 10) / 10.0f;
+                r->vx = (int16_t)mu_net__get_u16_le(pkt.payload + 14) / 10.0f;
+                r->vy = (int16_t)mu_net__get_u16_le(pkt.payload + 16) / 10.0f;
+                r->height_m = (int32_t)mu_net__get_u32_le(pkt.payload + 4) / 100.0f;
+                r->score = (int32_t)mu_net__get_u32_le(pkt.payload + 18);
+                r->alive = (pkt.payload[22] & 1u) ? 1u : 0u;
+                r->lives = pkt.payload[23];
+                r->char_eq = pkt.payload[24];
+                r->tint = pkt.payload[25];
+                r->last_tick = tick;
+                r->last_recv_ms = w->net_now_ms;
+                r->has_pos = 1u;
+                if (was_alive && !r->alive && w->net_active && !w->net_result &&
+                    w->mode == MODE_PLAYING && net_alive_remote_count(w) == 0u)
+                    net_finish_run(w, au, native, 1u, 2u, w->net.local_id);
+            }
+            break;
+        }
+        case NET_PKT_STATE: {
+            RemotePlayer *r;
+            if (pkt.len < 10u)
+                break;
+            if (w->net.role == MU_NET_ROLE_HOST)
+                net_relay(w, pkt.peer, NET_PKT_STATE, pkt.payload, pkt.len, false);
+            r = net_remote_get(w, pkt.peer, true);
+            if (r) {
+                r->score = (int32_t)mu_net__get_u32_le(pkt.payload + 2);
+                r->height_m = (int32_t)mu_net__get_u32_le(pkt.payload + 6) / 100.0f;
+            }
+            if (pkt.payload[0] & 2u) { /* reached the target: race over */
+                if (w->net_active && !w->net_result)
+                    net_finish_run(w, au, native, 2u, 5u, pkt.payload[1]);
+            } else if (pkt.payload[0] & 1u) { /* eliminated */
+                if (r)
+                    r->alive = 0u;
+                if (w->net_active && !w->net_result && w->mode == MODE_PLAYING &&
+                    net_alive_remote_count(w) == 0u)
+                    net_finish_run(w, au, native, 1u, 2u, w->net.local_id);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
 static void step_world(GameWorld *w, AudioSys *au, struct android_app *native, float frame_dt) {
     float dt = fminf(frame_dt, 0.05f);
     if (w->mode == MODE_PLAYING) {
@@ -3329,8 +3811,15 @@ static void step_world(GameWorld *w, AudioSys *au, struct android_app *native, f
             step_sim_fixed(w, au, native, SIM_DT);
             w->sim_accum -= SIM_DT;
             steps++;
+            if (w->net_active && w->mode == MODE_PLAYING) {
+                w->net_tick++;
+                if (w->net_tick % NET_SNAPSHOT_PERIOD_TICKS == 0u)
+                    net_send_snapshot(w);
+            }
         }
         if (w->sim_accum > SIM_DT * 2.0f) w->sim_accum = 0.0f;
+        if (w->net_active && w->mode == MODE_PLAYING)
+            w->net_race_t += dt;
 #ifdef MUGFX_DIAGNOSTICS
         uint64_t dt_ns = mu_time_now() - t0;
         w->dbg_sim_us = (uint32_t)(dt_ns / 1000ull);
@@ -3338,7 +3827,13 @@ static void step_world(GameWorld *w, AudioSys *au, struct android_app *native, f
     } else {
         w->time += dt;
         step_fx(w, dt);
-        if (w->mode == MODE_START) {
+        if (w->mode == MODE_NET_COUNTDOWN) {
+            w->countdown_t -= dt;
+            if (w->countdown_t <= 0.0f) {
+                w->mode = MODE_PLAYING;
+                w->sim_accum = 0.0f;
+            }
+        } else if (w->mode == MODE_START) {
             float plat_y = -w->logical_h * 0.65f;
             if (w->solid.count > 0u) w->solid.y[0] = plat_y;
             float cycle   = fabsf(sinf(w->time * 2.8f));
@@ -3355,12 +3850,41 @@ static void step_world(GameWorld *w, AudioSys *au, struct android_app *native, f
             w->sprout_ang = sinf(w->time * 2.8f) * 0.14f;
             w->camera_y = -w->logical_h; w->prev_camera_y = w->camera_y;
             w->blink_t -= dt;
-            if (w->blink_t < -0.11f) w->blink_t = 2.4f + 2.6f * rng_f(w);
+            if (w->blink_t < -0.11f) w->blink_t = 2.4f + 2.6f * rng_fx(w);
         } else if (w->mode == MODE_GAMEOVER) {
             w->gameover_t += dt;
             float p    = clampf(w->gameover_t / 0.65f, 0.0f, 1.0f);
             float ease = 1.0f - (1.0f - p) * (1.0f - p) * (1.0f - p);
             w->display_score = (float)w->score * ease;
+        }
+    }
+
+    /* LAN race end conditions (this device). Limits are optional and
+       host-set: distance 0 / time 0 mean limitless, so a limitless race
+       ends only when one player is left climbing. Reaching a limit ends
+       it for everyone who hears our STATE; our own death (already
+       committed by the sim) => eliminated, race continues for survivors. */
+    if (w->net_active && !w->net_result) {
+        if (w->mode == MODE_PLAYING && w->net_target_m > 0 &&
+            w->max_height / 10.0f >= (float)w->net_target_m) {
+            net_finish_run(w, au, native, 1u, 1u, w->net.local_id);
+        } else if (w->mode == MODE_PLAYING && w->net_limit_time_s > 0 &&
+                   w->net_race_t >= (float)w->net_limit_time_s) {
+            float best_alt = w->max_height / 10.0f;
+            uint8_t best_id = w->net.local_id;
+            uint32_t ri;
+            for (ri = 0; ri < w->remote_count; ++ri) {
+                if (w->remotes[ri].has_pos && w->remotes[ri].height_m > best_alt) {
+                    best_alt = w->remotes[ri].height_m;
+                    best_id = (uint8_t)w->remotes[ri].id;
+                }
+            }
+            if (best_id == w->net.local_id)
+                net_finish_run(w, au, native, 1u, 6u, best_id);
+            else
+                net_finish_run(w, au, native, 2u, 6u, best_id);
+        } else if (w->mode == MODE_GAMEOVER) {
+            net_finish_run(w, au, native, 2u, 4u, 0xFFu);
         }
     }
 }
@@ -3682,31 +4206,21 @@ static void draw_hero_cosmetics(DrawBatch *b, const Assets *as, const GameWorld 
 }
 
 /* Oklab color space interpolation (sRGB -> Linear -> Oklab -> Linear -> sRGB) */
-static void oklab_lerp_rgb(const float a[3], const float b[3], float t, float out[3]) {
-    float al[3], bl[3];
-    for (int i = 0; i < 3; i++) {
-        al[i] = powf(fmaxf(a[i], 0.0f), 2.2f);
-        bl[i] = powf(fmaxf(b[i], 0.0f), 2.2f);
-    }
-    float la = cbrtf(fmaxf(0.41222147f * al[0] + 0.53633254f * al[1] + 0.05144599f * al[2], 1e-6f));
-    float ma = cbrtf(fmaxf(0.21190350f * al[0] + 0.68069955f * al[1] + 0.10739696f * al[2], 1e-6f));
-    float sa = cbrtf(fmaxf(0.08830246f * al[0] + 0.28171884f * al[1] + 0.62997870f * al[2], 1e-6f));
-    float oka[3] = {
-        0.21045426f * la + 0.79361779f * ma - 0.00407205f * sa,
-        1.97799850f * la - 2.42859221f * ma + 0.45059371f * sa,
-        0.02590404f * la + 0.78277177f * ma - 0.80867577f * sa,
-    };
-    float lb = cbrtf(fmaxf(0.41222147f * bl[0] + 0.53633254f * bl[1] + 0.05144599f * bl[2], 1e-6f));
-    float mb = cbrtf(fmaxf(0.21190350f * bl[0] + 0.68069955f * bl[1] + 0.10739696f * bl[2], 1e-6f));
-    float sb = cbrtf(fmaxf(0.08830246f * bl[0] + 0.28171884f * bl[1] + 0.62997870f * bl[2], 1e-6f));
-    float okb[3] = {
-        0.21045426f * lb + 0.79361779f * mb - 0.00407205f * sb,
-        1.97799850f * lb - 2.42859221f * mb + 0.45059371f * sb,
-        0.02590404f * lb + 0.78277177f * mb - 0.80867577f * sb,
-    };
-    float L = oka[0] + (okb[0] - oka[0]) * t;
-    float A = oka[1] + (okb[1] - oka[1]) * t;
-    float B = oka[2] + (okb[2] - oka[2]) * t;
+static void srgb_to_oklab(const float c[3], float out[4]) {
+    float l = powf(fmaxf(c[0], 0.0f), 2.2f);
+    float m = powf(fmaxf(c[1], 0.0f), 2.2f);
+    float s = powf(fmaxf(c[2], 0.0f), 2.2f);
+    float l_ = cbrtf(fmaxf(0.41222147f * l + 0.53633254f * m + 0.05144599f * s, 1e-6f));
+    float m_ = cbrtf(fmaxf(0.21190350f * l + 0.68069955f * m + 0.10739696f * s, 1e-6f));
+    float s_ = cbrtf(fmaxf(0.08830246f * l + 0.28171884f * m + 0.62997870f * s, 1e-6f));
+    out[0] = 0.21045426f * l_ + 0.79361779f * m_ - 0.00407205f * s_;
+    out[1] = 1.97799850f * l_ - 2.42859221f * m_ + 0.45059371f * s_;
+    out[2] = 0.02590404f * l_ + 0.78277177f * m_ - 0.80867577f * s_;
+    out[3] = 0.0f;
+}
+
+static void oklab_to_srgb(const float ok[3], float out[4]) {
+    float L = ok[0], A = ok[1], B = ok[2];
     float l_ = L + 0.39633778f * A + 0.21580376f * B;
     float m_ = L - 0.10556135f * A - 0.06385417f * B;
     float s_ = L - 0.08948418f * A - 1.29148555f * B;
@@ -3720,10 +4234,21 @@ static void oklab_lerp_rgb(const float a[3], const float b[3], float t, float ou
     out[3] = 1.0f;
 }
 
+static void oklab_lerp_rgb(const float a[3], const float b[3], float t, float out[4]) {
+    float oka[4], okb[4], ok[3];
+    srgb_to_oklab(a, oka);
+    srgb_to_oklab(b, okb);
+    ok[0] = oka[0] + (okb[0] - oka[0]) * t;
+    ok[1] = oka[1] + (okb[1] - oka[1]) * t;
+    ok[2] = oka[2] + (okb[2] - oka[2]) * t;
+    oklab_to_srgb(ok, out);
+}
+
 typedef struct { float top[3], mid[3], hor[3], cld[3], far[3], near[3], sh_alt, star, aurora, fx[4]; } SeasonPal;
-/* 17 Cohesive Seasonal Palettes (0..16):
-   Spring, Meadow, Rainy, Monsoon, Desert, Sunflower, Bamboo, Lavender, Coral,
-   Autumn, Lantern, Cavern, Candy, Winter, Ember, Shrine, Cosmos. */
+/* Cohesive seasonal palettes (0..20). The last band is Midnight Garden:
+   a deep indigo night with a lantern moon, dense stars and a faint aurora.
+   It is the only palette with a non-zero `night` flag, which turns on the
+   moon, player lantern light, fireflies, spirit birds and lantern towers. */
 static const SeasonPal THEME_PALS[SEASON_COUNT] = {
     /* 0  Spring    */ { {0.42f,0.52f,0.82f}, {0.86f,0.73f,0.87f}, {1.00f,0.91f,0.86f}, {1.00f,0.96f,0.98f}, {0.46f,0.63f,0.54f}, {0.31f,0.48f,0.42f}, 140.0f, 0.03f, 0.00f, {1.0f, 0.0f, 0.0f, 0.0f} },
     /* 1  Meadow    */ { {0.23f,0.52f,0.79f}, {0.51f,0.81f,0.90f}, {0.99f,0.88f,0.71f}, {1.00f,0.99f,0.96f}, {0.36f,0.59f,0.56f}, {0.20f,0.42f,0.41f}, 160.0f, 0.02f, 0.00f, {0.0f, 0.0f, 0.0f, 0.65f} },
@@ -3745,13 +4270,15 @@ static const SeasonPal THEME_PALS[SEASON_COUNT] = {
     /* 17 CandyWld  */ { {0.46f,0.72f,0.92f}, {0.99f,0.68f,0.86f}, {1.00f,0.94f,0.86f}, {1.00f,0.98f,0.99f}, {0.78f,0.60f,0.86f}, {0.62f,0.44f,0.74f}, 210.0f, 0.12f, 0.04f, {0.7f, 0.0f, 0.0f, 0.0f} },
     /* 18 Underwtr  */ { {0.04f,0.26f,0.48f}, {0.10f,0.52f,0.72f}, {0.34f,0.82f,0.88f}, {0.72f,0.96f,1.00f}, {0.08f,0.38f,0.54f}, {0.05f,0.28f,0.42f}, 420.0f, 0.10f, 0.55f, {0.0f, 0.0f, 0.0f, 0.45f} },
     /* 19 CottonFlf */ { {0.62f,0.76f,0.96f}, {0.90f,0.88f,0.98f}, {1.00f,0.95f,0.96f}, {1.00f,1.00f,1.00f}, {0.82f,0.84f,0.95f}, {0.72f,0.74f,0.89f}, 160.0f, 0.04f, 0.00f, {0.3f, 0.0f, 0.0f, 0.0f} },
+    /* 20 Nocturne  */ { {0.006f,0.009f,0.032f}, {0.016f,0.030f,0.082f}, {0.034f,0.060f,0.132f}, {0.150f,0.200f,0.350f}, {0.030f,0.050f,0.108f}, {0.010f,0.018f,0.052f}, 1520.0f, 1.00f, 0.16f, {0.0f, 0.0f, 0.0f, 0.0f} },
 };
 
 static void eval_sky_palette(float alt_m, FrameData *fd) {
     int theme = theme_at_m(alt_m);
     float band_start;
-    if (alt_m >= 38500.0f) {
-        band_start = 36000.0f + (float)((int)((alt_m - 36000.0f) / 2500.0f)) * 2500.0f;
+    if (alt_m >= CYCLE_START_M) {
+        band_start = CYCLE_START_M +
+                     (float)((int)((alt_m - CYCLE_START_M) / CYCLE_STEP_M)) * CYCLE_STEP_M;
     } else {
         int t = 0;
         while (t < SEASON_COUNT - 1 && alt_m >= THEME_BOUNDS[t]) t++;
@@ -3763,6 +4290,14 @@ static void eval_sky_palette(float alt_m, FrameData *fd) {
     int prev_theme = (theme == 0 && alt_m < 36000.0f) ? 0 : (theme == 0 ? SEASON_COUNT - 1 : theme - 1);
     const SeasonPal *pp = &THEME_PALS[prev_theme];
     const SeasonPal *cp = &THEME_PALS[theme];
+#ifdef MUGFX_DIAGNOSTICS
+    if (dbg_theme_override() >= 0) {
+        pp = cp = &THEME_PALS[theme];
+        /* Keep the preview honest: evaluate the sky at the biome's own
+           atmosphere height so the sun, clouds and hills fade out. */
+        bt = 1.0f;
+    }
+#endif
 
     const float *pa[6] = { pp->top, pp->mid, pp->hor, pp->cld, pp->far, pp->near };
     const float *ca[6] = { cp->top, cp->mid, cp->hor, cp->cld, cp->far, cp->near };
@@ -3770,12 +4305,23 @@ static void eval_sky_palette(float alt_m, FrameData *fd) {
     for (int k = 0; k < 6; k++) {
         oklab_lerp_rgb(pa[k], ca[k], bt, dst[k]);
     }
+    /* Hoist the forward Oklab transform out of the sky pixel shader: these are
+       the same three stops, so convert once per frame instead of per pixel. */
+    srgb_to_oklab(fd->sky_top, fd->sky_top_ok);
+    srgb_to_oklab(fd->sky_mid, fd->sky_mid_ok);
+    srgb_to_oklab(fd->sky_hor, fd->sky_hor_ok);
     fd->params[1] = pp->sh_alt + (cp->sh_alt - pp->sh_alt) * bt;
     fd->params[2] = pp->star + (cp->star - pp->star) * bt;
     fd->params[3] = pp->aurora + (cp->aurora - pp->aurora) * bt;
     for (int k = 0; k < 4; k++) {
         fd->season_fx[k] = pp->fx[k] + (cp->fx[k] - pp->fx[k]) * bt;
     }
+    /* 0..1 night mask: fades in across the Midnight Garden band entrance and
+       back out into the dawn of the next cycle. Drives moon, player lantern,
+       fireflies, spirit birds and lantern towers. */
+    float night_a = (prev_theme == NIGHT_THEME) ? 1.0f : 0.0f;
+    float night_b = (theme == NIGHT_THEME) ? 1.0f : 0.0f;
+    fd->night[0] = night_a + (night_b - night_a) * bt;
 }
 
 /* ============================================================
@@ -3814,6 +4360,13 @@ typedef struct UiLayout {
     Rect  shop_next;
     Rect  shop_life_up;
     Rect  cos_btn[COS_SLOT_COUNT];
+    Rect  btn_net_host;
+    Rect  btn_net_scan;
+    Rect  btn_net_dist;
+    Rect  btn_net_time;
+    Rect  btn_net_start;
+    Rect  btn_net_back;
+    Rect  host_rows[MU_NET_MAX_HOSTS];
 #ifdef MUGFX_DIAGNOSTICS
     Rect  btn_dbg;
     Rect  dbg_cmds[6];
@@ -3894,6 +4447,22 @@ static UiLayout compute_ui_layout(uint32_t sw_u, uint32_t sh_u) {
     float cx0 = (sw - ctotal) * 0.5f, cy  = sh * 0.365f;
     for (int s = 0; s < COS_SLOT_COUNT; s++) {
         ui.cos_btn[s] = (Rect){ cx0 + (float)s * (cw + cgap), cy, cw, 32.0f * uis };
+    }
+
+    /* LAN lobby controls (legacy-drawn; mui screens exclude net modes). */
+    {
+        float ly = sh * 0.26f;
+        ui.btn_net_host  = (Rect){ (sw - mw) * 0.5f, ly, mw, mh };
+        ui.btn_net_scan  = (Rect){ (sw - mw) * 0.5f, ly + mgap, mw, mh };
+        ui.btn_net_dist  = (Rect){ (sw - mw) * 0.5f, ly + mgap * 2.0f, mw, mh };
+        ui.btn_net_time  = (Rect){ (sw - mw) * 0.5f, ly + mgap * 3.0f, mw, mh };
+        for (uint32_t hr = 0; hr < MU_NET_MAX_HOSTS; ++hr) {
+            float rw = 300.0f * uis;
+            ui.host_rows[hr] = (Rect){ (sw - rw) * 0.5f, ly + mgap * 4.0f + (float)hr * 42.0f * uis,
+                                       rw, 36.0f * uis };
+        }
+        ui.btn_net_start = (Rect){ (sw - mw) * 0.5f, sh * 0.80f, mw, mh };
+        ui.btn_net_back  = (Rect){ (sw - mw) * 0.5f, sh * 0.80f + mgap, mw, mh };
     }
 
 #ifdef MUGFX_DIAGNOSTICS
@@ -4063,6 +4632,9 @@ typedef enum MuiAction {
     ACT_CTRL,
     ACT_OPACITY,
     ACT_JUMP_HELP,
+    ACT_PETALS,
+    ACT_SEASON_PREV,
+    ACT_SEASON_NEXT,
     ACT_RESUME,
     ACT_RESTART,
     ACT_MENU_PAUSE,
@@ -4074,6 +4646,7 @@ typedef enum MuiAction {
     ACT_COS_BASE = 40,   /* + CosSlot */
     ACT_TAB_BASE = 60,   /* + tab */
     ACT_CELL_BASE = 80,  /* + grid cell 0..7 */
+    ACT_LAN = 100,       /* menu -> LAN lobby */
 } MuiAction;
 
 typedef struct MuiCellPreview {
@@ -4103,7 +4676,7 @@ typedef struct MuiApp {
 
     MuiId scr_menu, scr_tut, scr_shop, scr_pause, scr_over;
     MuiId menu_hero_canvas;
-    MuiId btn_menu_shop, btn_menu_sound, btn_menu_wrap, btn_menu_ctrl, btn_menu_jump_help, lbl_menu_stats;
+    MuiId btn_menu_shop, btn_menu_sound, btn_menu_wrap, btn_menu_ctrl, btn_menu_jump_help, btn_menu_season, lbl_menu_stats;
     MuiId menu_hs_card, menu_hs_labels[5];
     MuiId cos_btns[COS_SLOT_COUNT];
     MuiId lbl_tut_lives, btn_tut;
@@ -4112,8 +4685,8 @@ typedef struct MuiApp {
     MuiId shop_cell_labels[8], shop_cell_canvas[8];
     MuiId shop_upg_box, btn_lifeup, lbl_stat_journey, lbl_stat_birds, lbl_stat_coins;
     MuiId shop_pagerow, lbl_shop_page;
-    MuiId lbl_pause_stats, btn_pause_sound, btn_pause_wrap, btn_pause_ctrl, btn_pause_opacity, btn_pause_jump_help;
-    MuiId lbl_over_score, lbl_over_stats, lbl_over_note, lbl_over_newbest;
+    MuiId lbl_pause_stats, btn_pause_sound, btn_pause_wrap, btn_pause_ctrl, btn_pause_opacity, btn_pause_jump_help, btn_pause_petals;
+    MuiId lbl_over_score, lbl_over_stats, lbl_over_note, lbl_over_newbest, lbl_over_net;
     MuiId over_hs_card, over_hs_labels[5];
 
     char dyn[64][56];
@@ -4124,12 +4697,12 @@ typedef struct MuiApp {
 static MuiApp g_mui_app;
 
 enum {
-    DYN_MENU_SHOP = 0, DYN_MENU_SOUND, DYN_MENU_WRAP, DYN_MENU_CTRL, DYN_MENU_JUMP_HELP, DYN_MENU_STATS,
+    DYN_MENU_SHOP = 0, DYN_MENU_SOUND, DYN_MENU_WRAP, DYN_MENU_CTRL, DYN_MENU_JUMP_HELP, DYN_MENU_SEASON, DYN_MENU_STATS,
     DYN_TUT_LIVES, DYN_TUT_BTN,
     DYN_SHOP_COINS, DYN_SHOP_PAGE, DYN_LIFEUP,
     DYN_STAT_JOURNEY, DYN_STAT_BIRDS, DYN_STAT_COINS,
-    DYN_PAUSE_STATS, DYN_PAUSE_SOUND, DYN_PAUSE_WRAP, DYN_PAUSE_CTRL, DYN_PAUSE_OPACITY, DYN_PAUSE_JUMP_HELP,
-    DYN_OVER_SCORE, DYN_OVER_STATS, DYN_OVER_NOTE,
+    DYN_PAUSE_STATS, DYN_PAUSE_SOUND, DYN_PAUSE_WRAP, DYN_PAUSE_CTRL, DYN_PAUSE_OPACITY, DYN_PAUSE_JUMP_HELP, DYN_PAUSE_PETALS,
+    DYN_OVER_SCORE, DYN_OVER_STATS, DYN_OVER_NOTE, DYN_OVER_NET,
     DYN_MENU_HS0, DYN_MENU_HS1, DYN_MENU_HS2, DYN_MENU_HS3, DYN_MENU_HS4,
     DYN_OVER_HS0, DYN_OVER_HS1, DYN_OVER_HS2, DYN_OVER_HS3, DYN_OVER_HS4,
     DYN_COS0, DYN_COS1, DYN_COS2, DYN_COS3,
@@ -4273,6 +4846,22 @@ static void mui_do_action(MuiApp *ma, int action) {
         save_write(native, &w->save);
         audio_play(au, SND_CLICK, 1.0f);
         break;
+    case ACT_PETALS:
+        w->save.flags ^= SAVE_FLAG_NO_PETALS;
+        save_write(native, &w->save);
+        audio_play(au, SND_CLICK, 1.0f);
+        break;
+    case ACT_SEASON_PREV:
+    case ACT_SEASON_NEXT: {
+        int s = save_start_season(&w->save);
+        s = (s + ((action == ACT_SEASON_NEXT) ? 1 : SEASON_COUNT - 1)) % SEASON_COUNT;
+        w->save.start_season = (uint8_t)s;
+        w->save.flags |= SAVE_FLAG_HAS_START_SEASON;
+        g_start_season = s;
+        save_write(native, &w->save);
+        audio_play(au, SND_CLICK, 1.0f);
+        break;
+    }
     case ACT_RESUME:
         if (w->mode == MODE_PAUSED) {
             w->mode = MODE_PLAYING;
@@ -4282,6 +4871,7 @@ static void mui_do_action(MuiApp *ma, int action) {
     case ACT_RESTART:
         if (w->mode == MODE_PAUSED) {
             audio_play(au, SND_CLICK, 1.0f);
+            net_stop(w);
             world_reset(w, true);
         }
         break;
@@ -4291,18 +4881,21 @@ static void mui_do_action(MuiApp *ma, int action) {
                               (int32_t)(w->max_height / 10.0f), &w->is_new_best);
             cosmetic_commit_run(w, native);
             audio_play(au, SND_CLICK, 1.0f);
+            net_stop(w);
             world_reset(w, false);
         }
         break;
     case ACT_REPLAY:
         if (w->mode == MODE_GAMEOVER && w->gameover_t > 0.25f) {
             audio_play(au, SND_CLICK, 1.0f);
+            net_stop(w);
             world_reset(w, true);
         }
         break;
     case ACT_MENU_OVER:
         if (w->mode == MODE_GAMEOVER && w->gameover_t > 0.25f) {
             audio_play(au, SND_CLICK, 1.0f);
+            net_stop(w);
             world_reset(w, false);
         }
         break;
@@ -4332,6 +4925,13 @@ static void mui_do_action(MuiApp *ma, int action) {
             audio_play(au, SND_CLICK, 1.0f);
         }
         break;
+    case ACT_LAN:
+        if (w->mode == MODE_START && !w->tut_open && !w->shop_open) {
+            w->mode = MODE_NET_LOBBY;
+            snprintf(w->net_status, sizeof(w->net_status), "HOST A GAME OR SCAN");
+            audio_play(au, SND_CLICK, 1.0f);
+        }
+        break;
     default:
         break;
     }
@@ -4354,7 +4954,7 @@ static void mui_back_pressed(MuiApp *ma) {
     else if (w->mode == MODE_START && w->shop_open) { w->shop_open = false; audio_play(au, SND_CLICK, 1.0f); }
     else if (w->mode == MODE_PLAYING) { w->mode = MODE_PAUSED; audio_play(au, SND_CLICK, 1.0f); }
     else if (w->mode == MODE_PAUSED)  { w->mode = MODE_PLAYING; audio_play(au, SND_CLICK, 1.0f); }
-    else if (w->mode == MODE_GAMEOVER){ world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
+    else if (w->mode == MODE_GAMEOVER){ net_stop(w); world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
 }
 
 /* ------------------------------------------------------------ mui styles --- */
@@ -4630,7 +5230,24 @@ static void mui_build_screens(MuiApp *ma) {
             .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF,
             .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
         });
-        ma->btn_menu_jump_help = mui_make_button(ma, row, "JUMP HELP: OFF", ACT_JUMP_HELP, 168.0f, 34.0f, false, 11.5f);
+        mui_set_layout(ui, row, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF, .gap = 5.0f,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
+        });
+        ma->btn_menu_jump_help = mui_make_button(ma, row, "JUMP: OFF", ACT_JUMP_HELP,
+                                                 108.0f, 34.0f, false, 10.5f);
+        mui_make_button(ma, row, "<", ACT_SEASON_PREV, 30.0f, 34.0f, false, 16.0f);
+        ma->btn_menu_season = mui_make_button(ma, row, "START: SPRING", ACT_SEASON_NEXT,
+                                              182.0f, 34.0f, false, 10.5f);
+        mui_make_button(ma, row, ">", ACT_SEASON_NEXT, 30.0f, 34.0f, false, 16.0f);
+    }
+    {
+        MuiId row = mui_make_row(ma, ma->scr_menu, 0.0f, MUI_ALIGN_CENTER);
+        mui_set_layout(ui, row, &(MuiLayout){
+            .mode = MUI_FLEX, .dir = MUI_ROW, .w = MUI_INF,
+            .cross_align = MUI_ALIGN_CENTER, .main_align = MUI_ALIGN_CENTER,
+        });
+        mui_make_button(ma, row, "LAN RACE", ACT_LAN, 232.0f, 44.0f, false, 16.0f);
     }
     {
         MuiId row = mui_make_row(ma, ma->scr_menu, 0.0f, MUI_ALIGN_CENTER);
@@ -4798,6 +5415,7 @@ static void mui_build_screens(MuiApp *ma) {
         ma->btn_pause_ctrl = mui_make_button(ma, card, "", ACT_CTRL, 248.0f, 46.0f, false, 15.0f);
         ma->btn_pause_opacity = mui_make_button(ma, card, "", ACT_OPACITY, 248.0f, 46.0f, false, 16.0f);
         ma->btn_pause_jump_help = mui_make_button(ma, card, "", ACT_JUMP_HELP, 248.0f, 46.0f, false, 15.0f);
+        ma->btn_pause_petals = mui_make_button(ma, card, "", ACT_PETALS, 248.0f, 44.0f, false, 15.0f);
         mui_make_button(ma, card, "MENU", ACT_MENU_PAUSE, 248.0f, 46.0f, false, 17.0f);
         mui_box(ui, ma->scr_pause, &(MuiLayout){ .flex_grow = 1.0f, .w = 1.0f });
     }
@@ -4824,6 +5442,7 @@ static void mui_build_screens(MuiApp *ma) {
         ma->lbl_over_score = mui_make_label(ma, card, "0", 44.0f, MUI_WEIGHT_BOLD, MUI_COL_TEXT);
         ma->lbl_over_stats = mui_make_label(ma, card, "", 12.0f, MUI_WEIGHT_MEDIUM, MUI_COL_DIM);
         ma->lbl_over_note = mui_make_label(ma, card, "", 12.5f, MUI_WEIGHT_BOLD, MUI_COL_GOLD);
+        ma->lbl_over_net = mui_make_label(ma, card, "", 14.0f, MUI_WEIGHT_BOLD, MUI_COL_GOLD);
         MuiId row = mui_make_row(ma, card, 10.0f, MUI_ALIGN_CENTER);
         mui_make_button(ma, row, "PLAY AGAIN", ACT_REPLAY, 142.0f, 50.0f, true, 16.0f);
         mui_make_button(ma, row, "MENU", ACT_MENU_OVER, 142.0f, 50.0f, false, 18.0f);
@@ -4839,6 +5458,7 @@ static void mui_build_screens(MuiApp *ma) {
     mui_set_visible(ui, ma->over_hs_card, false);
     mui_set_visible(ui, ma->lbl_over_newbest, false);
     mui_set_visible(ui, ma->lbl_over_note, false);
+    mui_set_visible(ui, ma->lbl_over_net, false);
 }
 
 /* --------------------------------------------------------- mui dynamic sync --- */
@@ -4865,7 +5485,9 @@ static void mui_sync_dynamic(MuiApp *ma) {
     mui_dyn_set(ma, DYN_MENU_SOUND, ma->btn_menu_sound, save_muted(&w->save) ? "SND OFF" : "SND ON");
     mui_dyn_set(ma, DYN_MENU_WRAP, ma->btn_menu_wrap, save_wrap(&w->save) ? "WRAP: ON" : "WRAP: OFF");
     mui_dyn_set(ma, DYN_MENU_CTRL, ma->btn_menu_ctrl, save_btn_ctrl(&w->save) ? "BTNS" : "DRAG");
-    mui_dyn_set(ma, DYN_MENU_JUMP_HELP, ma->btn_menu_jump_help, save_jump_helper(&w->save) ? "JUMP HELP: ON" : "JUMP HELP: OFF");
+    mui_dyn_set(ma, DYN_MENU_JUMP_HELP, ma->btn_menu_jump_help, save_jump_helper(&w->save) ? "JUMP: ON" : "JUMP: OFF");
+    snprintf(buf, sizeof buf, "START: %s", THEME_NAMES[save_start_season(&w->save)]);
+    mui_dyn_set(ma, DYN_MENU_SEASON, ma->btn_menu_season, buf);
     mu_bignum_to_short(&w->save.totals.score, bn, sizeof bn);
     char pals_bn[48];
     mu_bignum_to_short(&w->save.totals.birds, pals_bn, sizeof pals_bn);
@@ -5023,6 +5645,8 @@ static void mui_sync_dynamic(MuiApp *ma) {
     mui_dyn_set(ma, DYN_PAUSE_OPACITY, ma->btn_pause_opacity, buf);
     mui_dyn_set(ma, DYN_PAUSE_JUMP_HELP, ma->btn_pause_jump_help,
                 save_jump_helper(&w->save) ? "JUMP HELPER: ON" : "JUMP HELPER: OFF");
+    mui_dyn_set(ma, DYN_PAUSE_PETALS, ma->btn_pause_petals,
+                save_petals(&w->save) ? "PETALS: ON" : "PETALS: OFF");
 
     /* game over */
     int32_t shown = (int32_t)floorf(w->display_score + 0.5f);
@@ -5051,6 +5675,28 @@ static void mui_sync_dynamic(MuiApp *ma) {
         mui_style(ui, ma->lbl_over_note, &nst);
     }
     mui_dyn_set(ma, DYN_OVER_NOTE, ma->lbl_over_note, over_note);
+    {
+        const char *net_res = "";
+        char net_buf[48];
+        if (w->net_active && w->net_result == 1u) {
+            net_res = (w->net_end_reason == 3u) ? "YOU WIN - OPPONENT LEFT!"
+                      : (w->net_end_reason == 2u) ? "YOU WIN - LAST ONE CLIMBING!"
+                      : (w->net_end_reason == 6u) ? "YOU WIN - HIGHEST AT TIME!"
+                      : (w->net_end_reason == 1u) ? "YOU WIN - TARGET REACHED!"
+                      : "YOU WIN!";
+        } else if (w->net_active && w->net_result == 2u) {
+            if ((w->net_end_reason == 5u || w->net_end_reason == 6u) && w->net_winner_id != 0xFFu) {
+                snprintf(net_buf, sizeof(net_buf), "PLAYER %u WINS",
+                         (unsigned)(w->net_winner_id + 1u));
+                net_res = net_buf;
+            } else {
+                net_res = "YOU FELL!";
+            }
+        }
+        mui_set_visible(ui, ma->lbl_over_net, net_res[0] != '\0');
+        if (net_res[0] != '\0')
+            mui_dyn_set(ma, DYN_OVER_NET, ma->lbl_over_net, net_res);
+    }
     mui_set_visible(ui, ma->over_hs_card, w->save.count > 0u);
     for (int i = 0; i < 5; i++) {
         if ((uint32_t)i < w->save.count) {
@@ -5148,7 +5794,9 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
         else if (w->mode == MODE_START && w->shop_open) { w->shop_open = false; audio_play(au, SND_CLICK, 1.0f); }
         else if (w->mode == MODE_PLAYING) { w->mode = MODE_PAUSED; audio_play(au, SND_CLICK, 1.0f); }
         else if (w->mode == MODE_PAUSED)  { w->mode = MODE_PLAYING; audio_play(au, SND_CLICK, 1.0f); }
-        else if (w->mode == MODE_GAMEOVER){ world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_NET_LOBBY) { net_stop(w); world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_NET_COUNTDOWN) { w->mode = MODE_NET_LOBBY; w->net_active = 0u; w->net_result = 0u; audio_play(au, SND_CLICK, 1.0f); }
+        else if (w->mode == MODE_GAMEOVER){ net_stop(w); world_reset(w, false); audio_play(au, SND_CLICK, 1.0f); }
     }
 
     for (uint32_t i = 0; i < APP_MAX_TOUCHES; i++) {
@@ -5219,6 +5867,20 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
                 }
                 if (cos_hit >= 0) { w->pressed_btn = 20 + cos_hit; continue; }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_play))     { w->pressed_btn = 1; continue; }
+            } else if (w->mode == MODE_NET_LOBBY) {
+                if (pt_in_rect(tp->x, tp->y, ui->btn_net_host))  { w->pressed_btn = 101; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_net_scan))  { w->pressed_btn = 102; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_net_dist))  { w->pressed_btn = 105; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_net_time))  { w->pressed_btn = 106; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_net_start)) { w->pressed_btn = 104; continue; }
+                if (pt_in_rect(tp->x, tp->y, ui->btn_net_back))  { w->pressed_btn = 103; continue; }
+                if (w->net.role == MU_NET_ROLE_SCAN) {
+                    uint32_t hc = mu_net_host_count(&w->net);
+                    if (hc > 4u) hc = 4u;
+                    for (uint32_t hr = 0; hr < hc; ++hr) {
+                        if (pt_in_rect(tp->x, tp->y, ui->host_rows[hr])) { w->pressed_btn = 110 + (int32_t)hr; break; }
+                    }
+                }
             } else if (w->mode == MODE_PAUSED) {
                 if (pt_in_rect(tp->x, tp->y, ui->btn_pause) || pt_in_rect(tp->x, tp->y, ui->btn_resume)) { w->pressed_btn = 4; continue; }
                 if (pt_in_rect(tp->x, tp->y, ui->btn_restart))       { w->pressed_btn = 5; continue; }
@@ -5236,7 +5898,83 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
         if (tp->released) {
             int32_t pb = w->pressed_btn;
             w->pressed_btn = 0;
-            if (pb == 1 && w->mode == MODE_START && pt_in_rect(tp->x, tp->y, ui->btn_play)) {
+            if ((pb == 105 || pb == 106) && w->mode == MODE_NET_LOBBY &&
+                pt_in_rect(tp->x, tp->y, pb == 105 ? ui->btn_net_dist : ui->btn_net_time)) {
+                /* Host-only settings; 0 = limitless (the default). */
+                if (w->net.role == MU_NET_ROLE_HOST) {
+                    static const int32_t dist_steps[] = { 0, 250, 500, 750, 1000, 1500, 2000 };
+                    static const int32_t time_steps[] = { 0, 60, 120, 180, 300, 600 };
+                    if (pb == 105) {
+                        uint32_t i = 0;
+                        while (dist_steps[i] != w->net_limit_dist_m && i < 6u) ++i;
+                        w->net_limit_dist_m = dist_steps[(i + 1u) % 7u];
+                    } else {
+                        uint32_t i = 0;
+                        while (time_steps[i] != w->net_limit_time_s && i < 5u) ++i;
+                        w->net_limit_time_s = time_steps[(i + 1u) % 6u];
+                    }
+                    audio_play(au, SND_CLICK, 1.0f);
+                } else {
+                    audio_play(au, SND_BONK, 1.0f);
+                }
+                continue;
+            } else if (pb == 101 && w->mode == MODE_NET_LOBBY && pt_in_rect(tp->x, tp->y, ui->btn_net_host)) {
+                uint32_t room = (uint32_t)((mu_time_now() >> 10) % 9000u) + 1000u;
+                if (mu_net_host_start(&w->net, room, (uint16_t)MU_NET_DEFAULT_TCP_PORT,
+                                      (uint16_t)MU_NET_DEFAULT_UDP_PORT, (uint16_t)MU_NET_DEFAULT_DISC_PORT)) {
+                    uint32_t ip = 0;
+                    w->remote_count = 0;
+                    if (mu_net_local_ipv4(&ip)) w->net_local_ip = ip;
+                    snprintf(w->net_status, sizeof(w->net_status), "WAITING FOR PLAYERS...");
+                    audio_play(au, SND_CLICK, 1.0f);
+                } else {
+                    snprintf(w->net_status, sizeof(w->net_status), "HOST FAILED - WI-FI?");
+                    audio_play(au, SND_BONK, 1.0f);
+                }
+                continue;
+            } else if (pb == 102 && w->mode == MODE_NET_LOBBY && pt_in_rect(tp->x, tp->y, ui->btn_net_scan)) {
+                if (mu_net_scan_start(&w->net, (uint16_t)MU_NET_DEFAULT_DISC_PORT)) {
+                    w->remote_count = 0;
+                    snprintf(w->net_status, sizeof(w->net_status), "SCANNING...");
+                    audio_play(au, SND_CLICK, 1.0f);
+                } else {
+                    snprintf(w->net_status, sizeof(w->net_status), "SCAN FAILED - WI-FI?");
+                    audio_play(au, SND_BONK, 1.0f);
+                }
+                continue;
+            } else if (pb >= 110 && pb < 114 && w->mode == MODE_NET_LOBBY &&
+                       w->net.role == MU_NET_ROLE_SCAN && pt_in_rect(tp->x, tp->y, ui->host_rows[pb - 110])) {
+                uint32_t hr = (uint32_t)(pb - 110);
+                if (hr < mu_net_host_count(&w->net)) {
+                    mu_net_host_info info = mu_net_host_at(&w->net, hr);
+                    if (mu_net_join(&w->net, info.ip, info.tcp_port, info.udp_port)) {
+                        snprintf(w->net_status, sizeof(w->net_status), "CONNECTING...");
+                    } else {
+                        snprintf(w->net_status, sizeof(w->net_status), "CONNECT FAILED");
+                    }
+                }
+                audio_play(au, SND_CLICK, 1.0f); continue;
+            } else if (pb == 104 && w->mode == MODE_NET_LOBBY && w->net.role == MU_NET_ROLE_HOST &&
+                       pt_in_rect(tp->x, tp->y, ui->btn_net_start)) {
+                if (w->remote_count >= 1u) {
+                    uint64_t seed = (mu_time_now() ^ ((uint64_t)w->net.room_code << 32)) | 1ULL;
+                    uint8_t pl[20];
+                    mu_net__put_u32_le(pl + 0, (uint32_t)(seed & 0xFFFFFFFFULL));
+                    mu_net__put_u32_le(pl + 4, (uint32_t)(seed >> 32));
+                    mu_net__put_u32_le(pl + 8, (uint32_t)w->net_limit_dist_m);
+                    mu_net__put_u32_le(pl + 12, 3000u);
+                    mu_net__put_u32_le(pl + 16, (uint32_t)w->net_limit_time_s);
+                    mu_net_send_tcp_all(&w->net, NET_PKT_START, pl, sizeof(pl));
+                    net_start_local_race(w, seed, w->net_limit_dist_m, w->net_limit_time_s);
+                    audio_play(au, SND_CLICK, 1.0f);
+                } else {
+                    audio_play(au, SND_BONK, 1.0f);
+                }
+                continue;
+            } else if (pb == 103 && w->mode == MODE_NET_LOBBY && pt_in_rect(tp->x, tp->y, ui->btn_net_back)) {
+                net_stop(w);
+                audio_play(au, SND_CLICK, 1.0f); world_reset(w, false); continue;
+            } else if (pb == 1 && w->mode == MODE_START && pt_in_rect(tp->x, tp->y, ui->btn_play)) {
                 audio_play(au, SND_CLICK, 1.0f); world_reset(w, true); continue;
             } else if (pb == 25 && w->mode == MODE_START && !w->tut_open && pt_in_rect(tp->x, tp->y, ui->btn_help)) {
                 w->tut_open = true; audio_play(au, SND_CLICK, 1.0f); continue;
@@ -5352,17 +6090,17 @@ static void handle_input(AndroidApp *app, GameWorld *w, AudioSys *au, const UiLa
             } else if (pb == 4 && w->mode == MODE_PAUSED && (pt_in_rect(tp->x, tp->y, ui->btn_resume) || pt_in_rect(tp->x, tp->y, ui->btn_pause))) {
                 w->mode = MODE_PLAYING; audio_play(au, SND_CLICK, 1.0f); continue;
             } else if (pb == 5 && w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_restart)) {
-                audio_play(au, SND_CLICK, 1.0f); world_reset(w, true); continue;
+                audio_play(au, SND_CLICK, 1.0f); net_stop(w); world_reset(w, true); continue;
             } else if (pb == 28 && w->mode == MODE_PAUSED && pt_in_rect(tp->x, tp->y, ui->btn_menu)) {
                 /* Quit mid-run: commit the run like a game-over, then to menu. */
                 save_record_score(app->native, &w->save, w->score, (int32_t)(w->max_height / 10.0f), &w->is_new_best);
                 cosmetic_commit_run(w, app->native);
-                audio_play(au, SND_CLICK, 1.0f); world_reset(w, false); continue;
+                audio_play(au, SND_CLICK, 1.0f); net_stop(w); world_reset(w, false); continue;
             } else if (pb == 28 && w->mode == MODE_GAMEOVER && w->gameover_t > 0.25f && pt_in_rect(tp->x, tp->y, ui->btn_menu_go)) {
                 /* Run already committed at game-over: just return to menu. */
-                audio_play(au, SND_CLICK, 1.0f); world_reset(w, false); continue;
+                audio_play(au, SND_CLICK, 1.0f); net_stop(w); world_reset(w, false); continue;
             } else if (pb == 7 && w->mode == MODE_GAMEOVER && pt_in_rect(tp->x, tp->y, ui->btn_replay)) {
-                audio_play(au, SND_CLICK, 1.0f); world_reset(w, true); continue;
+                audio_play(au, SND_CLICK, 1.0f); net_stop(w); world_reset(w, true); continue;
             } else if (pb >= 20 && pb < 20 + COS_SLOT_COUNT && w->mode == MODE_START &&
                        pt_in_rect(tp->x, tp->y, ui->cos_btn[pb - 20])) {
                 cosmetic_cycle(w, (CosSlot)(pb - 20), app->native);
@@ -5489,6 +6227,16 @@ MU_INLINE void display_extent(Gpu *g, GpuInfo info, uint32_t *out_w, uint32_t *o
 
 static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayout *ui) {
     Gpu *g = app->gpu;
+#ifdef MUGFX_DIAGNOSTICS
+    static int perf_mode = -1;
+    if (perf_mode < 0) {
+        char pb[PROP_VALUE_MAX] = "";
+        __system_property_get("debug.bounce.perf", pb);
+        perf_mode = atoi(pb);
+    }
+#else
+    const int perf_mode = 0;
+#endif
     GpuInfo info = gpu_info(g);
     ensure_swap_pipes(g, res, frame_format(g));
     uint32_t disp_w = 0u, disp_h = 0u;
@@ -5509,6 +6257,8 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     FrameData *fd = (FrameData *)base;
     memset(fd, 0, sizeof *fd);
     eval_sky_palette(fmaxf(0.0f, -rcam_y / 10.0f), fd);
+    bool petals_on = save_petals(&w->save);
+    float night_mask = fd->night[0];
     fd->params[0] = w->time;
     fd->view[0]   = LOGICAL_W;
     fd->view[1]   = w->logical_h;
@@ -5595,6 +6345,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     const mu_sprite_rect *sp_underw_b    = spr_rect(as, SPR_PLAT_UNDERWATER_B);
     const mu_sprite_rect *sp_cotton_a    = spr_rect(as, SPR_PLAT_COTTON_A);
     const mu_sprite_rect *sp_cotton_b    = spr_rect(as, SPR_PLAT_COTTON_B);
+    const mu_sprite_rect *sp_noct_a      = spr_rect(as, SPR_PLAT_NOCTURNE_A);
+    const mu_sprite_rect *sp_noct_b      = spr_rect(as, SPR_PLAT_NOCTURNE_B);
+    const mu_sprite_rect *sp_tower_a     = spr_rect(as, SPR_NIGHT_TOWER_A);
+    const mu_sprite_rect *sp_tower_b     = spr_rect(as, SPR_NIGHT_TOWER_B);
+    const mu_sprite_rect *sp_lamp        = spr_rect(as, SPR_NIGHT_LAMP);
+    const mu_sprite_rect *sp_firefly     = spr_rect(as, SPR_NIGHT_FIREFLY);
+    const mu_sprite_rect *sp_petal       = spr_rect(as, SPR_NIGHT_PETAL);
     const mu_sprite_rect *sp_cage        = spr_rect(as, SPR_BIRD_CAGE);
     static const SpriteId bird_spr_ids[BIRD_COLOR_COUNT] = {
         SPR_SONGBIRD, SPR_SONGBIRD_GOLD, SPR_SONGBIRD_ROSE, SPR_SONGBIRD_MINT,
@@ -5621,7 +6378,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     bool wrap_on = save_wrap(&w->save);
     PlatCols sc = cols_solid(&w->solid);
     uint32_t solid_lim = (w->mode == MODE_START) ? MU_MIN(1u, w->solid.count) : w->solid.count;
-    const mu_sprite_rect *solid_sp[56] = {
+    const mu_sprite_rect *solid_sp[58] = {
         [0]  = sp_solid_a,    [1]  = sp_solid_b,
         [2]  = sp_snow,       [3]  = sp_frost,      [4]  = sp_phase,      [5]  = sp_crystal,
         [6]  = sp_solid_a,    [7]  = sp_solid_a,    [8]  = sp_solid_a,    [9]  = sp_solid_a,
@@ -5647,14 +6404,30 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         [50] = sp_underw_a,   [51] = sp_underw_b,
         [52] = sp_cotton_a,   [53] = sp_cotton_b,
         [54] = sp_solid_a,    [55] = sp_solid_a,
+        [56] = sp_noct_a,     [57] = sp_noct_b,
     };
+    /* Midnight skyline: dark lantern towers sit behind every platform and
+       scroll with the world, so the night biome reads as a place you climb
+       through rather than a tinted skybox. */
+    if (night_mask > 0.01f) {
+        for (uint32_t ti = 0; ti < w->towers.count; ti++) {
+            float ty = w->towers.y[ti];
+            float th = w->towers.h[ti];
+            if (ty - th > rcam_y + w->logical_h + 90.0f || ty < rcam_y - 220.0f) continue;
+            uint8_t tv = w->towers.variant[ti];
+            const mu_sprite_rect *tsp = (tv & 1u) ? sp_tower_b : sp_tower_a;
+            float tw = w->towers.w[ti] * ((tv & 0x80u) ? -1.0f : 1.0f);
+            push_sprite(&batch_world, tsp, w->towers.x[ti], ty, tw, th,
+                        0.86f, 0.90f, 1.0f, 0.92f, 0.0f);
+        }
+    }
     float ph_scale_d = 1.0f / (1.0f + (float)ascension_at_m(w->max_height * 0.1f) * 0.07f);
     for (uint32_t i = 0; i < solid_lim; i++) {
         if (w->solid.variant[i] == 4u && w->solid.phase[i] >= 2.05f * ph_scale_d) continue; /* phase ghost: gone */
         float py = w->solid.y[i] + w->solid.dip[i];
         float flex = clampf(w->solid.dip[i] * 0.0065f, -0.05f, 0.09f);
         float alpha = 1.0f;
-        const mu_sprite_rect *ssp = solid_sp[w->solid.variant[i] < 56u ? w->solid.variant[i] : 0u];
+        const mu_sprite_rect *ssp = solid_sp[w->solid.variant[i] < 58u ? w->solid.variant[i] : 0u];
         if (w->solid.variant[i] == 4u) {
             if (w->solid.phase[i] >= 1.6f * ph_scale_d) { /* shimmer telegraph */
                 alpha = 0.45f + 0.30f * sinf(w->time * 26.0f);
@@ -5715,6 +6488,26 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         }
     }
 
+    /* Garden lampposts line the Midnight Garden climb: every other solid
+       ledge carries a small moonlit post with a warm hanging lantern. The
+       body is drawn here (behind the hero); its halo and route light are
+       added in the additive pass below. */
+    if (night_mask > 0.01f) {
+        for (uint32_t pi = 0; pi < w->solid.count; pi++) {
+            if (w->solid.variant[pi] == 4u) continue;
+            float py0 = w->solid.y[pi];
+            float px  = w->solid.x[pi] + w->solid.w[pi] * 0.5f;
+            float py  = py0 + w->solid.dip[pi];
+            if (py < rcam_y - 130.0f || py > rcam_y + w->logical_h + 90.0f) continue;
+            int hsh = (int)(py0 * 0.173f) ^ (int)(px * 0.371f);
+            if ((hsh & 1) == 0) continue;
+            float side   = (hsh & 2) ? 1.0f : -1.0f;
+            float post_x = px + side * (w->solid.w[pi] * 0.5f - 16.0f);
+            push_sprite(&batch_world, sp_lamp, post_x, py + 1.0f,
+                        -38.0f * side, 72.0f, 1.0f, 1.0f, 1.0f, 0.97f, 0.0f);
+        }
+    }
+
     // 2. Homogeneous Pickup Tables
     if (w->mode != MODE_START) {
         PickupCols gc = cols_gems(&w->gems);       draw_pickups_soa(&batch_world, sp_gem,     &gc, 24.0f, w->time);
@@ -5762,11 +6555,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     }
 
     // 3. Homogeneous Pre-blend Particle Tables (puffs, rings, shards — zero type branch!)
+    float puff_dim = 1.0f - 0.62f * night_mask;
     for (uint32_t i = 0; i < w->puffs.count; i++) {
         float t  = clampf(w->puffs.life[i] * w->puffs.inv_max_life[i], 0.0f, 1.0f);
         float sz = w->puffs.size[i] * (1.25f - 0.5f * t);
         push_sprite_rot(&batch_world, sp_puff, w->puffs.x[i], w->puffs.y[i], sz, sz,
-                        w->puffs.rot[i], w->puffs.r[i], w->puffs.g[i], w->puffs.b[i], w->puffs.a[i] * t, 0);
+                        w->puffs.rot[i], w->puffs.r[i] * puff_dim, w->puffs.g[i] * puff_dim,
+                        w->puffs.b[i] * puff_dim, w->puffs.a[i] * t, 0);
     }
     for (uint32_t i = 0; i < w->rings.count; i++) {
         float t = clampf(w->rings.life[i] * w->rings.inv_max_life[i], 0.0f, 1.0f);
@@ -5850,6 +6645,170 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_sprite(&batch_world, sp_glow, 0.0f,      w->wrap_fx_y, 20.0f, ph, 1.0f, 0.92f, 0.62f, pa, 0.0f);
         push_sprite(&batch_world, sp_glow, LOGICAL_W, w->wrap_fx_y, 20.0f, ph, 1.0f, 0.92f, 0.62f, pa, 0.0f);
     }
+
+    /* Midnight Garden lighting. Everything here is emissive and additive so
+       the existing quarter-resolution bloom supplies the falloff: lantern
+       tower crowns, the hero's warm hand-lantern, fireflies and a rare
+       flight of spirit birds. */
+    if (night_mask > 0.01f && w->mode != MODE_GAMEOVER) {
+        float t  = w->time;
+        float nm = night_mask;
+
+        for (uint32_t ti = 0; ti < w->towers.count; ti++) {
+            float ty = w->towers.y[ti], th = w->towers.h[ti];
+            if (ty - th > rcam_y + w->logical_h + 90.0f || ty < rcam_y - 220.0f) continue;
+            uint8_t tv = w->towers.variant[ti];
+            float head_f = (tv & 1u) ? 0.878f : 0.892f;
+            float hy = ty - th * head_f;
+            float pulse = 0.82f + 0.18f * sinf(t * 1.35f + (float)ti * 1.7f);
+            float gsz = 30.0f + th * 0.10f;
+            float gr = (tv & 1u) ? 0.55f : 1.00f;
+            float gg = (tv & 1u) ? 0.86f : 0.72f;
+            float gb = (tv & 1u) ? 1.00f : 0.38f;
+            push_sprite(&batch_world, sp_glow, w->towers.x[ti], hy, gsz * 0.86f, gsz * 0.86f,
+                        gr, gg, gb, 0.24f * nm * pulse, 0);
+            push_sprite(&batch_world, sp_glow, w->towers.x[ti], hy, gsz * 0.38f, gsz * 0.38f,
+                        1.0f, 0.95f, 0.82f, 0.72f * nm * pulse, 0);
+        }
+
+        /* The hero carries a small warm lantern: wide ambient halo, bright
+           core, and a soft pool of light underfoot. */
+        float np = 0.94f + 0.06f * sinf(t * 2.3f);
+        push_sprite(&batch_world, sp_glow, rbx, rby, 100.0f * np, 90.0f * np,
+                    1.0f, 0.68f, 0.32f, 0.036f * nm, 0);
+        push_sprite(&batch_world, sp_glow, rbx, rby, 54.0f * np, 50.0f * np,
+                    1.0f, 0.86f, 0.52f, 0.10f * nm, 0);
+        push_sprite(&batch_world, sp_glow, rbx, rby + 30.0f, 40.0f, 88.0f,
+                    1.0f, 0.66f, 0.28f, 0.040f * nm, 0);
+        if (wrap_on) {
+            float wx = (rbx < LOGICAL_W * 0.5f) ? rbx + LOGICAL_W : rbx - LOGICAL_W;
+            push_sprite(&batch_world, sp_glow, wx, rby, 100.0f * np, 90.0f * np,
+                        1.0f, 0.68f, 0.32f, 0.036f * nm, 0);
+        }
+
+        /* Lamppost light: a warm crown, a soft shaft falling to the ledge and
+           a pool that makes the next landing read at a glance. This is the
+           street-lighting rhythm that guides the climb. */
+        for (uint32_t pi = 0; pi < w->solid.count; pi++) {
+            if (w->solid.variant[pi] == 4u) continue;
+            float py0 = w->solid.y[pi];
+            float px  = w->solid.x[pi] + w->solid.w[pi] * 0.5f;
+            float py  = py0 + w->solid.dip[pi];
+            if (py < rcam_y - 130.0f || py > rcam_y + w->logical_h + 90.0f) continue;
+            int hsh = (int)(py0 * 0.173f) ^ (int)(px * 0.371f);
+            if ((hsh & 1) == 0) continue;
+            float side   = (hsh & 2) ? 1.0f : -1.0f;
+            float post_x = px + side * (w->solid.w[pi] * 0.5f - 16.0f);
+            float head_x = post_x - side * 13.0f;
+            float head_y = py + 1.0f - 36.0f;
+            float pulse  = 0.90f + 0.10f * sinf(t * 1.9f + py0 * 0.01f);
+            /* The lamp is the light source: a layered spherical halo, a hot
+               core and a pool bright enough to bloom. */
+            push_sprite(&batch_world, sp_glow, head_x, head_y,
+                        52.0f * pulse, 52.0f * pulse,
+                        1.0f, 0.80f, 0.44f, 0.28f * nm, 0);
+            push_sprite(&batch_world, sp_glow, head_x, head_y, 24.0f, 24.0f,
+                        1.0f, 0.97f, 0.82f, 0.95f * nm * pulse, 0);
+            push_sprite_rot(&batch_world, sp_glow, head_x, py - 15.0f,
+                            34.0f, 46.0f, 0.0f,
+                            1.0f, 0.68f, 0.30f, 0.075f * nm, 0);
+            push_sprite(&batch_world, sp_glow, px, py + 1.5f,
+                        w->solid.w[pi] + 30.0f, 16.0f,
+                        1.0f, 0.82f, 0.48f, 0.18f * nm, 0);
+            /* A pair of fireflies orbits every lamp, so the light has life. */
+            for (int q = 0; q < 2; q++) {
+                float qs  = (float)q * 2.4f + py0 * 0.031f;
+                float ang = t * (0.85f + 0.30f * (float)q) + qs;
+                float rr  = 9.0f + 4.5f * sinf(t * 1.3f + qs);
+                float qx  = head_x + cosf(ang) * rr;
+                float qy  = head_y + sinf(ang * 0.9f + qs) * rr * 0.82f;
+                float fl  = 0.45f + 0.55f * sinf(t * 2.1f + qs * 2.0f);
+                float qa  = 0.62f * nm * (0.55f + 0.45f * fl);
+                push_sprite(&batch_world, sp_glow, qx, qy, 22.0f, 22.0f,
+                            0.62f, 1.0f, 0.36f, qa * 0.30f, 0);
+                push_sprite_rot(&batch_world, sp_firefly, qx, qy,
+                                15.0f, 13.0f, sinf(t * 0.9f + qs) * 0.4f,
+                                0.82f, 1.0f, 0.60f, qa, 0);
+            }
+        }
+
+        /* Fireflies. Screen-space so they feel close to the camera; the
+           three-pulse flicker makes the field breathe instead of glitter. */
+        float span = w->logical_h + 150.0f;
+        for (int f = 0; f < 16; f++) {
+            float seed = (float)f * 2.399963f;
+            float spd  = 5.0f + (float)(f % 4) * 2.2f;
+            float fy   = fmodf(seed * 83.0f + t * spd - rcam_y * 0.10f, span);
+            if (fy < 0.0f) fy += span;
+            float fx   = 12.0f + fmodf(seed * 61.0f +
+                         sinf(t * (0.30f + 0.05f * (float)(f & 3)) + seed * 5.0f) * 30.0f +
+                         800.0f, LOGICAL_W - 24.0f);
+            float flick = 0.5f + 0.5f * sinf(t * (1.3f + (float)(f % 5) * 0.31f) + seed * 7.0f);
+            bool  big   = (f % 4) == 0;                 /* a few readable heroes */
+            float a  = (big ? 0.42f : 0.22f) + (big ? 0.38f : 0.28f) * flick * flick * flick;
+            float sz = (big ? 15.0f : 9.0f) + (float)(f % 3) * 1.5f;
+            bool cool = (f % 7) == 0;
+            bool lime = !cool && (f % 3) == 1;
+            float fr = cool ? 0.58f : (lime ? 0.72f : 1.00f);
+            float fg = cool ? 0.92f : (lime ? 1.00f : 0.88f);
+            float fb = cool ? 1.00f : (lime ? 0.40f : 0.44f);
+            float wy = rcam_y - 75.0f + fy + 4.0f * sinf(t * 1.1f + seed * 2.0f);
+            a *= nm;
+            push_sprite(&batch_world, sp_glow, fx, wy, sz * 1.7f, sz * 1.7f,
+                        fr, fg, fb, a * 0.28f, 0);
+            push_sprite_rot(&batch_world, sp_firefly, fx, wy,
+                            sz * (0.94f + 0.08f * sinf(t * 18.0f + seed)),
+                            sz * 0.86f, sinf(t * 0.7f + seed) * 0.35f,
+                            fr, fg, fb, a, 0);
+        }
+
+        /* A loose swarm of companion fireflies circles the hero's lantern,
+           tying the warm light to something alive. */
+        for (int f = 0; f < 5; f++) {
+            float seed = (float)f * 2.1f;
+            float ang  = t * (0.55f + 0.12f * (float)f) + seed * 2.3f;
+            float rad  = 30.0f + 20.0f * sinf(t * 0.9f + seed);
+            float cxp  = rbx + cosf(ang) * rad;
+            float cyp  = rby + sinf(ang * 0.8f + seed) * rad * 0.72f;
+            float fl   = 0.40f + 0.60f * sinf(t * (1.5f + 0.25f * (float)f) + seed * 3.0f);
+            float a    = 0.50f * nm * (0.50f + 0.50f * fl);
+            float sz   = 11.0f + 1.4f * (float)f;
+            bool gold  = (f & 1) != 0;
+            float fr = gold ? 1.00f : 0.74f;
+            float fg = gold ? 0.88f : 1.00f;
+            float fb = gold ? 0.44f : 0.46f;
+            push_sprite(&batch_world, sp_glow, cxp, cyp, sz * 1.8f, sz * 1.8f,
+                        fr, fg, fb, a * 0.28f, 0);
+            push_sprite_rot(&batch_world, sp_firefly, cxp, cyp,
+                            sz, sz * 0.88f, sinf(t * 0.8f + seed) * 0.4f,
+                            fr, fg, fb, a, 0);
+        }
+
+        /* Spirit birds: one small V of light crosses every ~15 seconds. */
+        float bcyc = fmodf(t + 4.0f, 15.0f);
+        if (bcyc < 5.2f) {
+            float bp   = bcyc / 5.2f;
+            float ease = bp * bp * (3.0f - 2.0f * bp);
+            float fx0  = lerpf(-80.0f, LOGICAL_W + 80.0f, ease);
+            float fy0  = rcam_y + w->logical_h * 0.30f + 26.0f * sinf(bp * 3.4f);
+            for (int k = 0; k < 3; k++) {
+                float fk = (float)k;
+                float bx = fx0 - fk * 36.0f + 6.0f * sinf(t * 1.6f + fk);
+                float by = fy0 + fk * 15.0f + 4.0f * sinf(t * 2.0f + fk * 1.7f);
+                float flap = sinf(t * 7.5f + fk * 0.9f);
+                float wa = 0.20f * nm;
+                push_sprite_rot(&batch_world, sp_glow, bx - 9.0f, by,
+                                24.0f + 5.0f * flap, 7.0f,
+                                -0.45f - flap * 0.32f, 0.62f, 0.92f, 1.0f, wa, 0);
+                push_sprite_rot(&batch_world, sp_glow, bx + 9.0f, by,
+                                24.0f + 5.0f * flap, 7.0f,
+                                 0.45f + flap * 0.32f, 0.62f, 0.92f, 1.0f, wa, 0);
+                push_sprite(&batch_world, sp_glow, bx, by, 7.0f, 7.0f,
+                            1.0f, 0.88f, 0.58f, 0.32f * nm, 0);
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < w->sparks.count; i++) {
         float t  = clampf(w->sparks.life[i] * w->sparks.inv_max_life[i], 0.0f, 1.0f);
         float sz = w->sparks.size[i] * (0.4f + 0.8f * t);
@@ -5932,9 +6891,111 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             }
         }
     }
+    /* LAN ghosts: opponents interpolated between their 10 Hz snapshots,
+       drawn in the same world space (their by is absolute world Y). */
+    if (w->net_active) {
+        const mu_sprite_rect *sp_r_eye   = spr_rect(as, SPR_EYE_OPEN);
+        const mu_sprite_rect *sp_r_cheek = spr_rect(as, SPR_CHEEK);
+        const mu_sprite_rect *sp_r_mouth = spr_rect(as, SPR_MOUTH_SMILE);
+        for (uint32_t ri = 0; ri < w->remote_count; ++ri) {
+            RemotePlayer *r = &w->remotes[ri];
+            uint64_t interval;
+            float rt, gx, gy, rtilt;
+            int rcopy = 1;
+            float rxs[2];
+            uint8_t rceq;
+            if (!r->has_pos || !r->alive)
+                continue;
+            interval = (r->last_recv_ms > r->prev_recv_ms) ? (r->last_recv_ms - r->prev_recv_ms) : 100u;
+            rt = clampf((float)(w->net_now_ms - r->last_recv_ms) / (float)interval, 0.0f, 1.0f);
+            gx = (fabsf(r->bx - r->prev_bx) < LOGICAL_W * 0.5f) ? lerpf(r->prev_bx, r->bx, rt) : r->bx;
+            gy = lerpf(r->prev_by, r->by, rt);
+            if (gy < rcam_y - 90.0f || gy > rcam_y + w->logical_h + 90.0f)
+                continue; /* HUD arrow covers off-screen opponents */
+            rtilt = clampf(r->vx * 0.00055f, -0.26f, 0.26f);
+            rceq = r->char_eq < CHAR_COUNT ? r->char_eq : 0u;
+            rxs[0] = gx; rxs[1] = 0.0f;
+            if (wrap_on) {
+                if (gx < BALL_R + 8.0f)              { rxs[1] = gx + LOGICAL_W; rcopy = 2; }
+                else if (gx > LOGICAL_W - BALL_R - 8.0f) { rxs[1] = gx - LOGICAL_W; rcopy = 2; }
+            }
+            for (int c = 0; c < rcopy; ++c) {
+                float bx2 = rxs[c];
+                float ex = bx2 + clampf(r->vx * 0.008f, -3.5f, 3.5f);
+                float ey = gy - 1.5f + clampf(r->vy * 0.003f, -2.5f, 2.5f);
+                if (rceq == 0u) {
+                    emit_orb(bv, &bv_cnt, MAX_BLOB_VERTS, bx2, gy, BALL_R, BALL_R, rtilt, 0.0f, r->tint);
+                    push_sprite_rot(&batch_world, sp_sprout,
+                                    bx2 + sinf(rtilt) * (BALL_R * 0.84f), gy - cosf(rtilt) * (BALL_R * 0.84f),
+                                    23.0f, 18.5f, rtilt, 1, 1, 1, 0.9f, 0);
+                } else {
+                    push_sprite_rot(&batch_world, mu_atlas_rect(&as->atlas, as->char_spr[rceq]), bx2, gy, 42.0f, 42.0f,
+                                    rtilt, 1, 1, 1, 0.85f, 0);
+                }
+                push_sprite_rot(&batch_world, sp_r_cheek, ex - 7.8f, ey + 3.8f, 8.6f, 5.2f, rtilt, 1, 1, 1, 0.85f, 0);
+                push_sprite_rot(&batch_world, sp_r_cheek, ex + 7.8f, ey + 3.8f, 8.6f, 5.2f, rtilt, 1, 1, 1, 0.85f, 0);
+                push_sprite_rot(&batch_world, sp_r_eye, ex - 5.2f, ey, 8.6f, 8.6f, rtilt, 1, 1, 1, 0.9f, 0);
+                push_sprite_rot(&batch_world, sp_r_eye, ex + 5.2f, ey, 8.6f, 8.6f, rtilt, 1, 1, 1, 0.9f, 0);
+                push_sprite_rot(&batch_world, sp_r_mouth, ex, ey + 5.0f, 6.4f, 6.4f, rtilt, 1, 1, 1, 0.9f, 0);
+            }
+        }
+    }
+
     uint32_t face_count = (batch_world.count / 4u) - face_start;
 
-    // 6. Screen-space UI (Composite pass: SDF cards + Atlas icons + Crisp Text)
+    /* 6. Foreground petal drift — the near-camera layer. These are drawn after
+       the hero so they occlude everything, are deliberately larger and
+       softer than the sky petals, and carry a bokeh halo at close depths.
+       Colours follow the season; the layer stays sparse (10 petals) so it
+       never fights readability. */
+    uint32_t fore_start = batch_world.count / 4u;
+    {
+        int ftheme = theme_at_m(fmaxf(0.0f, -rcam_y / 10.0f));
+        float pr = 1.00f, pg = 0.82f, pb = 0.90f, fvis = 0.0f;
+        switch (ftheme) {
+            case 0:  pr = 1.00f; pg = 0.72f; pb = 0.82f; fvis = 1.00f; break; /* Spring blossom */
+            case 5:  pr = 1.00f; pg = 0.95f; pb = 0.62f; fvis = 0.70f; break; /* Sunflower pollen */
+            case 7:  pr = 0.88f; pg = 0.74f; pb = 1.00f; fvis = 1.00f; break; /* Lavender */
+            case 9:  pr = 1.00f; pg = 0.58f; pb = 0.28f; fvis = 0.85f; break; /* Autumn leaves */
+            case 12: pr = 1.00f; pg = 0.80f; pb = 0.95f; fvis = 0.75f; break; /* Candy petals */
+            case 19: pr = 1.00f; pg = 0.96f; pb = 1.00f; fvis = 0.80f; break; /* Cotton wisps */
+            case NIGHT_THEME:
+                     pr = 0.80f; pg = 0.90f; pb = 1.00f; fvis = 1.00f; break; /* Moon petals */
+            default: fvis = 0.0f; break;
+        }
+        if (fvis > 0.01f && petals_on) {
+            float span = w->logical_h + 170.0f;
+            float rush = clampf((-w->vy - 520.0f) / 900.0f, 0.0f, 1.0f);
+            for (int i = 0; i < 10; i++) {
+                float seed  = (float)i * 1.731f + 0.37f;
+                float depth = 0.38f + 0.62f * fmodf(seed * 3.1f, 1.0f);
+                float fy    = fmodf(seed * 211.0f + w->time * (24.0f + depth * 72.0f) - rcam_y * 0.04f, span);
+                if (fy < 0.0f) fy += span;
+                float fx    = 10.0f + fmodf(seed * 97.0f +
+                              sinf(w->time * (0.35f + depth * 0.55f) + seed * 4.0f) * 30.0f * depth +
+                              900.0f, LOGICAL_W - 20.0f);
+                float sz    = 9.0f + depth * 31.0f;
+                float rot   = w->time * (0.35f + depth * 0.85f) * ((i & 1) ? 1.0f : -1.0f) + seed;
+                float a     = (0.20f + 0.32f * depth) * fvis;
+                float wy    = rcam_y - 85.0f + fy;
+                if (depth > 0.78f) {
+                    push_sprite(&batch_world, sp_glow, fx, wy, sz * 2.6f, sz * 2.1f,
+                                pr, pg, pb, a * 0.13f, 0.0f);
+                }
+                push_sprite_rot(&batch_world, sp_petal, fx, wy, sz, sz * 0.92f, rot,
+                                pr, pg, pb, a, 0.0f);
+                if (depth > 0.72f) {
+                    /* short motion echo sells the near-camera speed */
+                    float trail = (24.0f + depth * 72.0f) * 0.05f * (1.0f + rush);
+                    push_sprite_rot(&batch_world, sp_petal, fx, wy + trail, sz * 1.03f, sz * 0.88f,
+                                    rot * 0.96f, pr, pg, pb, a * 0.22f, 0.0f);
+                }
+            }
+        }
+    }
+    uint32_t fore_count = (batch_world.count / 4u) - fore_start;
+
+    // 7. Screen-space UI (Composite pass: SDF cards + Atlas icons + Crisp Text)
     uint32_t ui_atlas_start = batch_world.count / 4u;
     float uis = ui->uis, sw = ui->sw, sh = ui->sh;
     /* Screens owned by mui (menu/tutorial/shop/pause/game over) are drawn by
@@ -5949,7 +7010,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                     1.0f, 0.48f, 0.22f, 0.34f * panic_ui * pulse, 0.0f);
     }
 
-    if (!mui_owns && (w->mode == MODE_PAUSED || w->mode == MODE_GAMEOVER)) {
+    if (!mui_owns && (w->mode == MODE_PAUSED || w->mode == MODE_GAMEOVER || w->mode == MODE_NET_LOBBY)) {
         push_sdf_box(&batch_world, (Rect){ -4, -4, sw + 8, sh + 8 }, 0.0f, 0.0f, 0.05f, 0.04f, 0.10f, 0.68f, 0, 0, 0);
     }
 
@@ -6226,6 +7287,30 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         if (w->save.count > 0u) {
             push_sdf_box(&batch_world, (Rect){ (sw - 266.0f * uis) * 0.5f, hs_y, 266.0f * uis, hs_h }, 14.0f * uis, 1.5f * uis, 0.10f, 0.08f, 0.17f, 0.84f, 0.28f, 0.24f, 0.40f);
         }
+    } else if (w->mode == MODE_NET_LOBBY) {
+        Rect card = { (sw - 330.0f * uis) * 0.5f, sh * 0.13f, 330.0f * uis, sh * 0.76f };
+        push_sdf_box(&batch_world, card, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.94f, 0.38f, 0.32f, 0.52f);
+        push_sdf_box(&batch_world, ui->btn_net_host,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_net_scan,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_net_dist,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_net_time,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        if (w->net.role == MU_NET_ROLE_SCAN) {
+            uint32_t hc = mu_net_host_count(&w->net);
+            if (hc > 4u) hc = 4u;
+            for (uint32_t hr = 0; hr < hc; ++hr) {
+                Rect rr = ui->host_rows[hr];
+                if (w->pressed_btn == 110 + (int32_t)hr) rr.y += 1.5f * uis;
+                push_sdf_box(&batch_world, rr, 12.0f * uis, 1.5f * uis,
+                             0.35f, 0.72f, 0.85f, 1.0f, 0.15f, 0.30f, 0.45f);
+            }
+        }
+        {
+            bool can_start = (w->net.role == MU_NET_ROLE_HOST && w->remote_count >= 1u);
+            push_sdf_box(&batch_world, ui->btn_net_start, 15.0f * uis, 1.5f * uis,
+                         can_start ? 0.99f : 0.22f, can_start ? 0.78f : 0.19f, can_start ? 0.30f : 0.34f,
+                         1.0f, 0.42f, 0.36f, 0.58f);
+        }
+        push_sdf_box(&batch_world, ui->btn_net_back,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
     }
 
     uint32_t ui_atlas_count = (batch_world.count / 4u) - ui_atlas_start;
@@ -6252,6 +7337,43 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_text(&batch_world, as, buf, 27.0f * uis, ui->safe_top + 36.0f * uis, 12.0f * uis, -1, 0.88f, 0.86f, 0.95f, 0.78f, false);
         snprintf(buf, sizeof buf, "%dm  +%dC", (int)(w->max_height / 10.0f), w->run_coins);
         push_text(&batch_world, as, buf, 27.0f * uis, ui->safe_top + 51.0f * uis, 11.5f * uis, -1, 1.0f, 0.86f, 0.44f, 0.94f, false);
+
+        if (w->net_active) {
+            int32_t local_alt = (int32_t)(w->max_height / 10.0f);
+            if (w->net_target_m > 0 && w->net_limit_time_s > 0) {
+                int32_t remain = w->net_limit_time_s - (int32_t)w->net_race_t;
+                if (remain < 0) remain = 0;
+                snprintf(buf, sizeof buf, "%dm/%dm  %d:%02d", (int)local_alt, (int)w->net_target_m,
+                         (int)(remain / 60), (int)(remain % 60));
+            } else if (w->net_target_m > 0) {
+                snprintf(buf, sizeof buf, "%dm/%dm", (int)local_alt, (int)w->net_target_m);
+            } else if (w->net_limit_time_s > 0) {
+                int32_t remain = w->net_limit_time_s - (int32_t)w->net_race_t;
+                if (remain < 0) remain = 0;
+                snprintf(buf, sizeof buf, "%dm  %d:%02d", (int)local_alt,
+                         (int)(remain / 60), (int)(remain % 60));
+            } else {
+                snprintf(buf, sizeof buf, "%dm", (int)local_alt);
+            }
+            push_text(&batch_world, as, buf, 27.0f * uis, ui->safe_top + 66.0f * uis, 11.0f * uis, -1, 0.55f, 0.90f, 0.98f, 0.95f, false);
+            for (uint32_t ri = 0; ri < w->remote_count; ++ri) {
+                RemotePlayer *r = &w->remotes[ri];
+                float sy;
+                int32_t diff;
+                if (!r->has_pos || !r->alive)
+                    continue;
+                sy = (r->by - rcam_y) * w->scale;
+                if (sy >= ui->safe_top + 80.0f * uis && sy <= ui->sh - 30.0f * uis)
+                    continue; /* ghost itself is on screen */
+                diff = (int32_t)(r->height_m - (float)local_alt);
+                snprintf(buf, sizeof buf, "P%u %+dm", (unsigned)(r->id + 1u), (int)diff);
+                push_text(&batch_world, as, buf,
+                          clampf(r->bx * w->scale, 44.0f * uis, ui->sw - 44.0f * uis),
+                          clampf(sy, ui->safe_top + 84.0f * uis, ui->sh - 26.0f * uis),
+                          13.0f * uis, 0, diff >= 0 ? 1.0f : 0.55f, diff >= 0 ? 0.62f : 0.90f,
+                          diff >= 0 ? 0.35f : 0.98f, 0.95f, false);
+            }
+        }
 
         if (w->combo >= 3) {
             snprintf(buf, sizeof buf, "x%d STREAK", w->combo);
@@ -6522,6 +7644,64 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 push_text(&batch_world, as, buf, hs_x + 246.0f * uis, ry, 13.0f * uis, 1, cr, cg, cb, 0.75f, false);
             }
         }
+    } else if (w->mode == MODE_NET_LOBBY) {
+        push_text(&batch_world, as, "LAN RACE", sw * 0.5f, sh * 0.17f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
+        push_text(&batch_world, as, w->net_status, sw * 0.5f, sh * 0.215f, 14.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.95f, false);
+        push_text(&batch_world, as, "HOST A GAME", sw * 0.5f, ui->btn_net_host.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+        push_text(&batch_world, as, "SCAN FOR GAMES", sw * 0.5f, ui->btn_net_scan.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+        if (w->net.role == MU_NET_ROLE_HOST) {
+            if (w->net_limit_dist_m > 0)
+                snprintf(buf, sizeof buf, "DISTANCE: %dm", (int)w->net_limit_dist_m);
+            else
+                snprintf(buf, sizeof buf, "DISTANCE: LIMITLESS");
+            push_text(&batch_world, as, buf, sw * 0.5f, ui->btn_net_dist.y + 13.0f * uis, 17.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+            if (w->net_limit_time_s > 0)
+                snprintf(buf, sizeof buf, "TIME: %d:%02d", (int)(w->net_limit_time_s / 60), (int)(w->net_limit_time_s % 60));
+            else
+                snprintf(buf, sizeof buf, "TIME: LIMITLESS");
+            push_text(&batch_world, as, buf, sw * 0.5f, ui->btn_net_time.y + 13.0f * uis, 17.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
+        } else {
+            push_text(&batch_world, as, "DISTANCE: HOST SETS", sw * 0.5f, ui->btn_net_dist.y + 13.0f * uis, 17.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.9f, false);
+            push_text(&batch_world, as, "TIME: HOST SETS", sw * 0.5f, ui->btn_net_time.y + 13.0f * uis, 17.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.9f, false);
+        }
+        {
+            bool can_start = (w->net.role == MU_NET_ROLE_HOST && w->remote_count >= 1u);
+            push_text(&batch_world, as, "START RACE", sw * 0.5f, ui->btn_net_start.y + 13.0f * uis, 18.0f * uis, 0,
+                      can_start ? 0.15f : 0.92f, can_start ? 0.11f : 0.90f, can_start ? 0.22f : 0.95f, 1.0f, false);
+        }
+        push_text(&batch_world, as, "BACK", sw * 0.5f, ui->btn_net_back.y + 13.0f * uis, 18.0f * uis, 0, 0.92f, 0.90f, 0.95f, 1.0f, false);
+        if (w->net.role == MU_NET_ROLE_HOST && w->net_local_ip) {
+            char ipbuf[32];
+            mu_net_format_ipv4(w->net_local_ip, ipbuf, sizeof(ipbuf));
+            snprintf(buf, sizeof buf, "YOUR WI-FI IP: %s", ipbuf);
+            push_text(&batch_world, as, buf, sw * 0.5f, ui->host_rows[0].y - 8.0f * uis, 14.0f * uis, 0, 0.55f, 0.90f, 0.98f, 0.95f, false);
+        }
+        if (w->net.role == MU_NET_ROLE_SCAN) {
+            uint32_t hc = mu_net_host_count(&w->net);
+            if (hc > 4u) hc = 4u;
+            for (uint32_t hr = 0; hr < hc; ++hr) {
+                mu_net_host_info info = mu_net_host_at(&w->net, hr);
+                char ipbuf[32];
+                mu_net_format_ipv4(info.ip, ipbuf, sizeof(ipbuf));
+                snprintf(buf, sizeof buf, "%s  ROOM %u", ipbuf, (unsigned)info.room_code);
+                push_text(&batch_world, as, buf, sw * 0.5f, ui->host_rows[hr].y + 9.0f * uis, 15.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+            }
+            if (hc == 0u) {
+                push_text(&batch_world, as, "NO GAMES FOUND YET...", sw * 0.5f, ui->host_rows[0].y + 9.0f * uis, 14.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.85f, false);
+            }
+        }
+        if (w->net.role == MU_NET_ROLE_GUEST) {
+            push_text(&batch_world, as, "SAME WI-FI REQUIRED", sw * 0.5f, ui->host_rows[0].y + 9.0f * uis, 13.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.85f, false);
+        }
+    }
+
+    if (w->mode == MODE_NET_COUNTDOWN) {
+        int32_t n = (int32_t)ceilf(w->countdown_t);
+        if (n < 1) n = 1;
+        if (n > 3) n = 3;
+        snprintf(buf, sizeof buf, "%d", (int)n);
+        push_text(&batch_world, as, buf, sw * 0.5f, sh * 0.40f, 84.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
+        push_text(&batch_world, as, "GET READY", sw * 0.5f, sh * 0.34f, 18.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.95f, false);
     }
 
     uint32_t ui_text_count = (batch_world.count / 4u) - ui_text_start;
@@ -6540,6 +7720,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     uint32_t bh = MU_MAX(disp_h >> 2, 1u);
 
     fg_begin(app->fg);
+    FgImage  fg_sky   = fg_rt(app->fg, bw, bh, FMT_RGBA8_UNORM);
     FgImage  fg_scene = fg_rt(app->fg, disp_w, disp_h, FMT_RGBA8_UNORM);
     FgImage  fg_bloom = fg_rt(app->fg, bw, bh, FMT_RGBA8_UNORM);
     FgImage  fg_paper = fg_import(app->fg, as->paper_img);
@@ -6549,19 +7730,33 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     FgBuffer fg_fbuf  = fg_buf(app->fg, res->frame_bufs[slot]);
     FgBuffer fg_qidx  = fg_buf(app->fg, res->quad_idx_buf);
 
+    FG_PASS(app->fg, p, .name = "sky", .pipe = res->pipe_sky,
+            .colors  = { rt_clear(fg_sky, 0, 0, 0, 1) },
+            .images  = { tex(fg_paper) },
+            .buffers = { ubo_stages(fg_fbuf, STAGE_FRAGMENT) }) {
+        bind_uniform_buffer(p, ubo_rng);
+        fg_bind_sampler_at(p, 0, res->samp_lin);
+        fg_bind_sampler_at(p, 1, res->samp_rep);
+        fg_bind_tex_at(app->fg, p, 0, fg_paper);
+        if (perf_mode != 1) draw_push(p, base_push, 3, 1);
+    }
+
+    BouncePush bg = base_push;
+    bg.u0 = 1u;
     FG_PASS(app->fg, p, .name = "scene", .pipe = res->pipe_sky,
             .colors  = { rt_clear(fg_scene, 0, 0, 0, 1) },
-            .images  = { tex(fg_paper), tex(fg_atlas) },
+            .images  = { tex(fg_sky), tex(fg_atlas) },
             .buffers = { ubo_stages(fg_fbuf, STAGE_FRAGMENT),
                          { .buffer = fg_fbuf, .access = FG_READ_VERTEX, .stages = STAGE_VERTEX_INPUT },
                          { .buffer = fg_qidx, .access = FG_READ_INDEX,  .stages = STAGE_VERTEX_INPUT } }) {
         bind_uniform_buffer(p, ubo_rng);
         fg_bind_sampler_at(p, 0, res->samp_lin);
         fg_bind_sampler_at(p, 1, res->samp_rep);
-        fg_bind_tex_at(app->fg, p, 0, fg_paper);
-        draw_push(p, base_push, 3, 1);
+        fg_bind_tex_at(app->fg, p, 0, fg_sky);
+        draw_push(p, bg, 3, 1);
 
-        if (world_pre_count > 0u || world_add_count > 0u || hero_back_count > 0u || face_count > 0u) {
+        if (world_pre_count > 0u || world_add_count > 0u || hero_back_count > 0u ||
+            face_count > 0u || fore_count > 0u) {
             bind_index_buffer(p, qidx_rng, INDEX_U16);
             fg_bind_tex_at(app->fg, p, 7, fg_atlas);
         }
@@ -6590,8 +7785,12 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
             draw_indexed(p, BYTE_SPAN(base_push), face_count * 6u, 1u, face_start * 6u, 0);
         }
+        if (fore_count > 0u) {
+            bind_pipe(p, res->pipe_sprite);
+            bind_vertex_buffers(p, sp_vtx, RANGE_NIL);
+            draw_indexed(p, BYTE_SPAN(base_push), fore_count * 6u, 1u, fore_start * 6u, 0);
+        }
     }
-
     BouncePush bp = base_push;
     bp.extra[0] = w->bloom_boost;
     bp.extra[1] = 1.0f / (float)disp_w;
@@ -6603,12 +7802,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         bind_uniform_buffer(p, ubo_rng);
         fg_bind_sampler_at(p, 0, res->samp_lin);
         fg_bind_tex_at(app->fg, p, 0, fg_scene);
-        draw_push(p, bp, 3, 1);
+        if (perf_mode != 2) draw_push(p, bp, 3, 1);
     }
-
     Format ffmt = frame_format(g);
     BouncePush cp = base_push;
-    cp.extra[0] = 0.12f + 0.13f * w->bloom_boost;
+    /* Night gets extra bloom so the lanterns read as light sources against a
+       nearly black environment; the scene itself stays dark. */
+    cp.extra[0] = 0.12f + 0.13f * w->bloom_boost + 0.17f * night_mask;
     cp.extra[1] = 1.3f / (float)bw;
     cp.extra[2] = 1.3f / (float)bh;
     cp.u2       = (uint32_t)tf;
@@ -6624,7 +7824,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         fg_bind_sampler_at(p, 0, res->samp_lin);
         fg_bind_tex_at(app->fg, p, 0, fg_scene);
         fg_bind_tex_at(app->fg, p, 1, fg_bloom);
-        draw_push(p, cp, 3, 1);
+        if (perf_mode != 3) draw_push(p, cp, 3, 1);
 
         if (ui_atlas_count > 0u || ui_text_count > 0u) {
             BouncePush up = base_push;
@@ -6643,7 +7843,6 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             }
         }
     }
-
     if (MU_UNLIKELY(!fg_execute(app->fg, NULL))) {
         LOGE(TAG, "fg_execute failed: %s", gpu_error(g));
     }
@@ -6664,6 +7863,9 @@ void android_main(struct android_app *native) {
         .size_of_gpu_pool       = 64u << 20,
         .size_of_transient_pool = 8u << 20,
         .size_of_staging_pool   = 32u << 20,
+#ifdef MUGFX_DIAGNOSTICS
+        .enable_graphics_profiler = true,
+#endif
 #ifdef ENABLE_VALIDATION
         .enable_validation = true,
 #endif
@@ -6677,6 +7879,7 @@ void android_main(struct android_app *native) {
     static GameWorld world; /* static: avoids blowing Android NativeActivity thread stack */
     static GpuRes res;
     memset(&world, 0, sizeof world);
+    mu_net_init(&world.net);
     init_gpu_res(&app, &res);
     if (!res.ready) { app_quit(&app); return; }
 
@@ -6736,7 +7939,11 @@ void android_main(struct android_app *native) {
         g_mui_app.plat.fw = disp_w;
         g_mui_app.plat.fh = disp_h;
         g_mui_app.plat.scale_v = (float)disp_w / LOGICAL_W;
-        bool mui_active = (world.mode != MODE_PLAYING);
+        /* LAN lobby/countdown are legacy-drawn (no mui screen owns them),
+           so they take the handle_input path like gameplay. */
+        bool mui_active = (world.mode != MODE_PLAYING &&
+                           world.mode != MODE_NET_LOBBY &&
+                           world.mode != MODE_NET_COUNTDOWN);
         if (mui_active && g_mui_app.ui) {
             if (app.input.back_pressed) mui_back_pressed(&g_mui_app);
             mui_sync_dynamic(&g_mui_app);
@@ -6761,6 +7968,7 @@ void android_main(struct android_app *native) {
         }
 #endif
 
+        net_pump(&world, &audio, native);
         step_world(&world, &audio, native, dt);
         draw_frame(&app, &res, &world, &ui);
         if (mui_active && g_mui_app.ui) {
@@ -6768,6 +7976,34 @@ void android_main(struct android_app *native) {
             mui_end_frame(g_mui_app.ui);
         }
         app_end(&app);
+#ifdef MUGFX_DIAGNOSTICS
+        {
+            static uint32_t perf_frames;
+            static double   perf_ms;
+            perf_frames++;
+            perf_ms += (double)dt * 1000.0;
+            if (perf_frames >= 60u) {
+                GpuProfileResult pr;
+                bool have = gpu_profile_result(app.gpu, &pr);
+                FrameStats fs = frame_stats(app.gpu);
+                LOGI(TAG, "PERF 60f: wall=%.2fms gpu=%.2fms cpu=%.2fms gpu_valid=%d margin=%.2fms misses=%llu refresh=%.1fHz",
+                     perf_ms / (double)perf_frames,
+                     have ? pr.frame_gpu_ms : -1.0f,
+                     have ? pr.frame_cpu_ms : -1.0f,
+                     have ? (int)pr.frame_gpu_valid : -1,
+                     fs.present_margin_ms,
+                     (unsigned long long)fs.present_misses,
+                     fs.refresh_hz);
+                if (have)
+                    for (uint32_t pi = 0; pi < pr.pass_count; ++pi)
+                        LOGI(TAG, "PERF pass %s: %.2fms valid=%d",
+                             pr.passes[pi].name, pr.passes[pi].gpu_ms,
+                             (int)pr.passes[pi].gpu_valid);
+                perf_frames = 0u;
+                perf_ms     = 0.0;
+            }
+        }
+#endif
     }
 
     audio_quit(&audio);

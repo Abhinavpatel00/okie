@@ -5,6 +5,8 @@
     android:versionName="1.0">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <!-- LAN multiplayer (same-Wi-Fi sockets via mu_net) -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- 0x400000 == Vulkan 1.0.0 -->
     <uses-feature android:name="android.hardware.vulkan.version"
         android:version="0x400000" android:required="true" />

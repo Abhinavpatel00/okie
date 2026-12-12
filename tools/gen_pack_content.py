@@ -443,6 +443,210 @@ def build_extra_platforms(svg_to_pil):
         ),
         0.5, 0.5,
     )
+
+    # ---------------------------------------------------------------
+    # Midnight Garden (night biome): moonlit ledges, lantern towers and
+    # a single soft petal used by the foreground drift layer.
+    # ---------------------------------------------------------------
+    sprites["plat_nocturne_a"] = make_plat("ntA", "#58719E", "#2C406C", "#172343",
+        "#0A0F20", "#04060D",
+        '<ellipse cx="44" cy="13" rx="10" ry="2.7" fill="#FFC46A" opacity="0.85"/>'
+        '<ellipse cx="44" cy="13" rx="16" ry="4.5" fill="#FFC46A" opacity="0.16"/>'
+        '<circle cx="126" cy="12" r="2.4" fill="#BFE4FF" opacity="0.75"/>'
+        '<path d="M108 11 L110 6 L112 11 L117 12 L112 13 L110 18 L108 13 L103 12 Z" fill="#D6E8FF" opacity="0.65"/>')
+    sprites["plat_nocturne_b"] = make_plat("ntB", "#637CAC", "#334A7A", "#1A284C",
+        "#0B1126", "#05070F",
+        '<path d="M20 12 Q84 7 148 12" fill="none" stroke="#FFD98A" stroke-width="1.8" opacity="0.45"/>'
+        '<circle cx="84" cy="12" r="4.4" fill="#FFE3A0" opacity="0.92"/>'
+        '<circle cx="84" cy="12" r="9" fill="#FFC46A" opacity="0.14"/>'
+        '<circle cx="52" cy="13" r="2" fill="#CFE8FF" opacity="0.85"/>'
+        '<circle cx="118" cy="13" r="1.7" fill="#CFE8FF" opacity="0.75"/>')
+
+    # Lantern tower A — tiered moon-pagoda silhouette with a lit crown.
+    sprites["night_tower_a"] = (
+        svg_to_pil(
+            f"""<defs>
+            <linearGradient id="twAb" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#27345F"/><stop offset="52%" stop-color="#111938"/>
+                <stop offset="100%" stop-color="#05080F"/></linearGradient>
+            <linearGradient id="twAr" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#6F8DD4" stop-opacity="0.62"/>
+                <stop offset="42%" stop-color="#3E548F" stop-opacity="0"/>
+                <stop offset="100%" stop-color="#080C18" stop-opacity="0"/></linearGradient>
+            <radialGradient id="twAg" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#FFE7B0" stop-opacity="0.85"/>
+                <stop offset="45%" stop-color="#FFC46A" stop-opacity="0.30"/>
+                <stop offset="100%" stop-color="#FFB24A" stop-opacity="0"/></radialGradient>
+            </defs>
+            <!-- plinth -->
+            <path d="M38 418 L130 418 L120 396 L48 396 Z" fill="#070B16" stroke="#1B2650" stroke-width="2"/>
+            <!-- lower tier -->
+            <path d="M56 396 L112 396 L105 330 L63 330 Z" fill="url(#twAb)" stroke="#1D2A54" stroke-width="2"/>
+            <path d="M38 332 Q84 314 130 332 L122 344 Q84 330 46 344 Z" fill="#1A2448" stroke="#2C3C72" stroke-width="1.8"/>
+            <!-- middle tier -->
+            <path d="M67 330 L101 330 L96 256 L72 256 Z" fill="url(#twAb)" stroke="#1D2A54" stroke-width="2"/>
+            <path d="M50 258 Q84 242 118 258 L111 270 Q84 256 57 270 Z" fill="#1A2448" stroke="#2C3C72" stroke-width="1.8"/>
+            <!-- upper tier -->
+            <path d="M74 256 L94 256 L90 192 L78 192 Z" fill="url(#twAb)" stroke="#1D2A54" stroke-width="2"/>
+            <path d="M58 194 Q84 180 110 194 L104 206 Q84 192 64 206 Z" fill="#1A2448" stroke="#2C3C72" stroke-width="1.8"/>
+            <!-- spire + crown lantern -->
+            <path d="M80 192 L80 66 L88 66 L88 192 Z" fill="url(#twAb)" stroke="#1D2A54" stroke-width="1.6"/>
+            <path d="M70 68 L98 68 L94 56 L74 56 Z" fill="#1B2650" stroke="#31427A" stroke-width="1.6"/>
+            <circle cx="84" cy="46" r="22" fill="url(#twAg)"/>
+            <circle cx="84" cy="46" r="7.5" fill="#FFE7B0"/>
+            <circle cx="84" cy="46" r="3.6" fill="#FFF6D8"/>
+            <path d="M84 30 L84 38" stroke="#FFD98A" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M84 54 L84 66" stroke="#FFC46A" stroke-width="1.4" stroke-linecap="round" opacity="0.7"/>
+            <!-- rim light down the moon side -->
+            <path d="M63 394 L69 332 M74 328 L79 258 M81 254 L84 196" stroke="url(#twAr)" stroke-width="2.4" stroke-linecap="round"/>
+            <!-- lit windows -->
+            <rect x="75" y="352" width="7" height="12" rx="2.4" fill="#FFC46A" opacity="0.9"/>
+            <rect x="90" y="358" width="5" height="8" rx="2" fill="#FF9E5A" opacity="0.7"/>
+            <rect x="79" y="296" width="6" height="10" rx="2" fill="#FFD98A" opacity="0.85"/>
+            <rect x="86" y="222" width="5" height="9" rx="2" fill="#FFC46A" opacity="0.8"/>
+            <!-- hanging lanterns under the eaves -->
+            <circle cx="54" cy="341" r="3.2" fill="#FFD98A" opacity="0.9"/>
+            <circle cx="114" cy="341" r="3.2" fill="#FFD98A" opacity="0.9"/>
+            <circle cx="62" cy="267" r="2.6" fill="#FFE3A0" opacity="0.8"/>
+            <circle cx="106" cy="267" r="2.6" fill="#FFE3A0" opacity="0.8"/>
+            """,
+            168, 424,
+        ),
+        0.5, 1.0,
+    )
+
+    # Lantern tower B — slender observatory spire; reads at a glance in a crowd.
+    sprites["night_tower_b"] = (
+        svg_to_pil(
+            f"""<defs>
+            <linearGradient id="twBb" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#223058"/><stop offset="55%" stop-color="#0F1632"/>
+                <stop offset="100%" stop-color="#05080F"/></linearGradient>
+            <linearGradient id="twBr" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#6B89D0" stop-opacity="0.55"/>
+                <stop offset="46%" stop-color="#33477F" stop-opacity="0"/>
+                <stop offset="100%" stop-color="#070A14" stop-opacity="0"/></linearGradient>
+            <radialGradient id="twBg" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#BFE9FF" stop-opacity="0.75"/>
+                <stop offset="40%" stop-color="#7FC6FF" stop-opacity="0.26"/>
+                <stop offset="100%" stop-color="#5AA6E8" stop-opacity="0"/></radialGradient>
+            </defs>
+            <path d="M34 338 L110 338 L104 320 L40 320 Z" fill="#070B16" stroke="#1A2448" stroke-width="2"/>
+            <path d="M46 320 L98 320 L90 118 L54 118 Z" fill="url(#twBb)" stroke="#1C2850" stroke-width="2"/>
+            <path d="M44 122 Q70 108 100 122 L94 136 Q70 124 50 136 Z" fill="#1A2448" stroke="#2A3A6E" stroke-width="1.7"/>
+            <rect x="50" y="92" width="44" height="30" rx="4" fill="#0B1022" stroke="#2C3C72" stroke-width="2"/>
+            <circle cx="72" cy="107" r="18" fill="url(#twBg)"/>
+            <circle cx="72" cy="107" r="6" fill="#DFF3FF"/>
+            <path d="M46 92 L72 60 L98 92 Z" fill="#182344" stroke="#2C3C72" stroke-width="2"/>
+            <path d="M72 60 L72 44" stroke="#BFE4FF" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="72" cy="42" r="3.6" fill="#E8F8FF"/>
+            <path d="M52 318 L58 120" stroke="url(#twBr)" stroke-width="2.2" stroke-linecap="round"/>
+            <rect x="64" y="250" width="5" height="14" rx="2.2" fill="#BFE4FF" opacity="0.85"/>
+            <rect x="64" y="190" width="5" height="14" rx="2.2" fill="#FFD98A" opacity="0.8"/>
+            <rect x="64" y="154" width="5" height="10" rx="2" fill="#BFE4FF" opacity="0.65"/>
+            <path d="M64 314 L80 314 L80 296 Q72 288 64 296 Z" fill="#0A0F20" stroke="#243466" stroke-width="1.6"/>
+            <path d="M48 324 L96 324" stroke="#FFC46A" stroke-width="1.6" opacity="0.35"/>
+            """,
+            144, 344,
+        ),
+        0.5, 1.0,
+    )
+
+    # A garden lamppost that lights the climbing route: slim moonlit post,
+    # curved arm and a warm hanging lantern. Anchor is the base so it stands
+    # on a ledge; mirrored when it grows from the right-hand edge.
+    sprites["night_lamp"] = (
+        svg_to_pil(
+            f"""<defs>
+            <linearGradient id="nlP" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#5A74B8"/><stop offset="45%" stop-color="#2A3A66"/>
+                <stop offset="100%" stop-color="#111A36"/></linearGradient>
+            <linearGradient id="nlG" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#FFFDF0"/><stop offset="45%" stop-color="#FFE08A"/>
+                <stop offset="100%" stop-color="#FFB24A"/></linearGradient>
+            <radialGradient id="nlA" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#FFF3C8" stop-opacity="0.80"/>
+                <stop offset="48%" stop-color="#FFD06A" stop-opacity="0.26"/>
+                <stop offset="100%" stop-color="#FFB84D" stop-opacity="0"/></radialGradient>
+            </defs>
+            <!-- warm aura behind the lantern -->
+            <circle cx="50" cy="60" r="31" fill="url(#nlA)"/>
+            <!-- pedestal -->
+            <path d="M22 116 L42 116 L38 106 L26 106 Z" fill="#111A36" stroke="#3C4E82" stroke-width="1.8"/>
+            <path d="M28 108 L36 108 L34 96 L30 96 Z" fill="url(#nlP)"/>
+            <!-- post -->
+            <rect x="29.5" y="48" width="5" height="50" fill="url(#nlP)" stroke="#3C4E82" stroke-width="1.2"/>
+            <path d="M31 50 L31 96" stroke="#6C88C8" stroke-width="0.9" opacity="0.55"/>
+            <!-- finial and curved arm -->
+            <circle cx="32" cy="45" r="4.2" fill="#2A3A66" stroke="#5C74B0" stroke-width="1.4"/>
+            <path d="M32 46 Q32 34 46 34 Q54 34 54 42" fill="none" stroke="#3C4E82" stroke-width="4" stroke-linecap="round"/>
+            <path d="M33 45 Q34 36 46 36 Q51 36 52 41" fill="none" stroke="#6C88C8" stroke-width="1.1" stroke-linecap="round" opacity="0.6"/>
+            <!-- hanging chain + lantern -->
+            <path d="M54 42 L54 48" stroke="#5C74B0" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M44 48 Q54 44 64 48 L61 52 L47 52 Z" fill="#2A3A66" stroke="#5C74B0" stroke-width="1.4"/>
+            <rect x="46" y="51" width="16" height="18" rx="5" fill="url(#nlG)" stroke="#3C4E82" stroke-width="1.5"/>
+            <path d="M54 54 C57 58 57 62 54 65 C51 62 51 58 54 54 Z" fill="#FFF9E6"/>
+            <circle cx="54" cy="59.5" r="4.6" fill="#FFF3D2" opacity="0.65"/>
+            <path d="M54 69 L48 69 L50 74 L58 74 L60 69 Z" fill="#2A3A66" stroke="#5C74B0" stroke-width="1.3"/>
+            <circle cx="54" cy="76.5" r="1.6" fill="#FFD98A"/>
+            """,
+            64, 120,
+        ),
+        0.5, 1.0,
+    )
+
+    # A little glowing firefly: hot abdomen, pale wings and a baked halo. Drawn
+    # additively at night so it reads as a living light, not another star.
+    sprites["night_firefly"] = (
+        svg_to_pil(
+            f"""<defs>
+            <radialGradient id="ffG" cx="50%" cy="52%" r="50%">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+                <stop offset="30%" stop-color="#F2FFB0" stop-opacity="0.95"/>
+                <stop offset="62%" stop-color="#B6FF5A" stop-opacity="0.42"/>
+                <stop offset="100%" stop-color="#7FE04A" stop-opacity="0"/></radialGradient>
+            </defs>
+            <!-- baked spherical aura -->
+            <circle cx="16" cy="17" r="15.5" fill="url(#ffG)"/>
+            <!-- wings -->
+            <ellipse cx="9.5" cy="12.5" rx="5.6" ry="3.2" transform="rotate(-26 9.5 12.5)"
+                     fill="#F2FFFF" opacity="0.72"/>
+            <ellipse cx="22.5" cy="12.5" rx="5.6" ry="3.2" transform="rotate(26 22.5 12.5)"
+                     fill="#F2FFFF" opacity="0.72"/>
+            <ellipse cx="10.5" cy="20.5" rx="4.4" ry="2.4" transform="rotate(22 10.5 20.5)"
+                     fill="#DCFFEE" opacity="0.42"/>
+            <ellipse cx="21.5" cy="20.5" rx="4.4" ry="2.4" transform="rotate(-22 21.5 20.5)"
+                     fill="#DCFFEE" opacity="0.42"/>
+            <!-- head + abdomen -->
+            <circle cx="16" cy="12.8" r="2.6" fill="#E6FF96"/>
+            <path d="M14.5 10.6 L12.8 7.6 M17.5 10.6 L19.2 7.6"
+                  stroke="#D8FF8A" stroke-width="0.9" stroke-linecap="round" opacity="0.8"/>
+            <ellipse cx="16" cy="19.5" rx="4.6" ry="5.6" fill="#F6FFC0" stroke="#8FCB3A" stroke-width="0.8"/>
+            <circle cx="16" cy="19.0" r="2.4" fill="#FFFFFF"/>
+            """,
+            32, 32,
+        ),
+        0.5, 0.5,
+    )
+
+    # Soft storybook petal (foreground drift, tinted per season at runtime).
+    sprites["night_petal"] = (
+        svg_to_pil(
+            f"""<defs>
+            <radialGradient id="ptG" cx="42%" cy="34%" r="72%">
+                <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.98"/>
+                <stop offset="62%" stop-color="#FFE9F2" stop-opacity="0.9"/>
+                <stop offset="100%" stop-color="#FFC9DF" stop-opacity="0.55"/></radialGradient>
+            </defs>
+            <path d="M24 3 C37 9, 45 22, 41 35 C38 45, 28 48, 24 40 C20 48, 10 45, 7 35 C3 22, 11 9, 24 3 Z"
+                  fill="url(#ptG)"/>
+            <path d="M24 8 L24 38" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" opacity="0.55"/>
+            <path d="M24 22 Q18 18 14 20 M24 30 Q30 26 34 28" fill="none" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round" opacity="0.4"/>
+            """,
+            48, 48,
+        ),
+        0.5, 0.5,
+    )
     return sprites
 
 

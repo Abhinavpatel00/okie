@@ -85,3 +85,9 @@ at greater heights more than five thousand player meets enemy which tries to kil
 if character/player gets a little slow misses two three tiles then the player gets killed by enemy and improve ui even if it requires changes in mugfx do it 
 
 
+
+
+
+
+
+what about adding cute bright fireflies with glow if the player takes them out of cage then they follow the player

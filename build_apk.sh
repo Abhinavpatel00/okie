@@ -40,7 +40,7 @@ echo "== 2/5 shaders (slangc -> SPIR-V -> spirv.h)"
 mkdir -p "$OUT/spv"
 ENTRIES="vs_screen fs_sky vs_sprite fs_sprite vs_blob fs_blob fs_bloom_pre fs_composite"
 for e in $ENTRIES; do
-    "$SLANGC" shaders/bounce.slang -target spirv -profile spirv_1_0 -O2 -fp-mode fast -fvk-use-entrypoint-name -entry "$e" -o "$OUT/spv/$e.spv"
+    "$SLANGC" shaders/bounce.slang -target spirv -profile spirv_1_0 -O2 -fp-mode fast -I "$MUGFX/mu_lib" -fvk-use-entrypoint-name -entry "$e" -o "$OUT/spv/$e.spv"
 done
 python3 - "$OUT" $ENTRIES <<'PY'
 import os, sys
