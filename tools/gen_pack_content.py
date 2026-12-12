@@ -80,6 +80,33 @@ def build_extra_platforms(svg_to_pil):
     sprites["plat_candy_b"] = make_plat("cdB", "#D9F7FF", "#94DEFF", "#55B3EB", "#D69E73", "#A66E49",
         '<ellipse cx="84" cy="13" rx="22" ry="4" fill="#FFFFFF" opacity="0.75"/>')
 
+    # Candy World (frosted wafer & mint-swirl sprinkle ledges)
+    sprites["plat_candyw_a"] = make_plat("cwA", "#FFD1E6", "#FF75B5", "#D9418A", "#E8B07B", "#B87A48",
+        '<rect x="34" y="12" width="10" height="3.5" rx="1.7" fill="#FFF380" transform="rotate(-15 39 14)"/>'
+        '<rect x="80" y="11" width="10" height="3.5" rx="1.7" fill="#8CF7E8" transform="rotate(12 85 13)"/>'
+        '<rect x="122" y="12" width="10" height="3.5" rx="1.7" fill="#B8FF9E" transform="rotate(-18 127 14)"/>')
+    sprites["plat_candyw_b"] = make_plat("cwB", "#C8FFF2", "#75EED8", "#35BFA8", "#E8B07B", "#B87A48",
+        '<circle cx="44" cy="13" r="5" fill="#FF85B8"/><circle cx="44" cy="13" r="2.2" fill="#FFFFFF"/>'
+        '<circle cx="124" cy="13" r="5" fill="#FF85B8"/><circle cx="124" cy="13" r="2.2" fill="#FFFFFF"/>')
+
+    # Underwater World with Bubbles
+    sprites["plat_underwater_a"] = make_plat("uwA", "#8CF7FF", "#34C6DC", "#1685A3", "#2A5778", "#183750",
+        '<circle cx="40" cy="13" r="5" fill="#D9FFFF" fill-opacity="0.65" stroke="#FFFFFF" stroke-width="1.3"/>'
+        '<circle cx="122" cy="12" r="4" fill="#D9FFFF" fill-opacity="0.65" stroke="#FFFFFF" stroke-width="1.2"/>'
+        '<circle cx="84" cy="14" r="3.2" fill="#D9FFFF" fill-opacity="0.7" stroke="#FFFFFF" stroke-width="1.1"/>')
+    sprites["plat_underwater_b"] = make_plat("uwB", "#A3FFE8", "#47D6B8", "#1B9682", "#2A5778", "#183750",
+        '<circle cx="56" cy="13" r="4.5" fill="#E0FFFF" fill-opacity="0.7" stroke="#FFFFFF" stroke-width="1.2"/>'
+        '<circle cx="110" cy="13" r="5.5" fill="#E0FFFF" fill-opacity="0.7" stroke="#FFFFFF" stroke-width="1.3"/>')
+
+    # Cotton / Fluffy World
+    sprites["plat_cotton_a"] = make_plat("ctA", "#FFFFFF", "#F5F0FF", "#DFD4F7", "#E2D5F5", "#C4B2E3",
+        '<circle cx="34" cy="13" r="7" fill="#FFFFFF" opacity="0.92"/>'
+        '<circle cx="84" cy="12" r="8" fill="#FFFFFF" opacity="0.95"/>'
+        '<circle cx="134" cy="13" r="7" fill="#FFFFFF" opacity="0.92"/>')
+    sprites["plat_cotton_b"] = make_plat("ctB", "#FFF7FA", "#FFE3EE", "#F2C4D8", "#E6D2DC", "#C9AEBC",
+        '<circle cx="48" cy="13" r="7.5" fill="#FFF9FC" opacity="0.92"/>'
+        '<circle cx="116" cy="13" r="7.5" fill="#FFF9FC" opacity="0.92"/>')
+
     # Volcanic Ember
     sprites["plat_ember_a"] = make_plat("emA", "#FFB070", "#E86635", "#AD3618", "#473438", "#291D21",
         '<circle cx="48" cy="15" r="3.5" fill="#FFF08A"/><circle cx="120" cy="15" r="3.5" fill="#FFF08A"/>')
@@ -140,6 +167,231 @@ def build_extra_platforms(svg_to_pil):
     }
     for name, (body, wing, tail) in BIRD_PALETTES.items():
         sprites[name] = make_songbird(body, wing, tail)
+
+    # Additional cute animals & chibi characters freed from cages
+    sprites["critter_bunny"] = (
+        svg_to_pil(
+            f"""<ellipse cx="18" cy="11" rx="4.5" ry="9" transform="rotate(-10 18 11)" fill="#FFF5F8" stroke="{INK}" stroke-width="2.2"/>
+            <ellipse cx="18" cy="11" rx="2" ry="5.5" transform="rotate(-10 18 11)" fill="#FFA8C8"/>
+            <ellipse cx="30" cy="11" rx="4.5" ry="9" transform="rotate(10 30 11)" fill="#FFF5F8" stroke="{INK}" stroke-width="2.2"/>
+            <ellipse cx="30" cy="11" rx="2" ry="5.5" transform="rotate(10 30 11)" fill="#FFA8C8"/>
+            <ellipse cx="24" cy="27" rx="11.5" ry="10.5" fill="#FFF5F8" stroke="{INK}" stroke-width="2.4"/>
+            <circle cx="19.5" cy="25" r="1.9" fill="{INK}"/><circle cx="28.5" cy="25" r="1.9" fill="{INK}"/>
+            <circle cx="16" cy="28" r="2.2" fill="#FFB3CE" opacity="0.8"/><circle cx="32" cy="28" r="2.2" fill="#FFB3CE" opacity="0.8"/>
+            <polygon points="22.5,27 25.5,27 24,29" fill="#FF7EA8"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_kitty"] = (
+        svg_to_pil(
+            f"""<polygon points="12,18 14,7 22,15" fill="#FFB570" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <polygon points="36,18 34,7 26,15" fill="#FFB570" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <polygon points="14,16 15,10 20,15" fill="#FFD4E2"/><polygon points="34,16 33,10 28,15" fill="#FFD4E2"/>
+            <ellipse cx="24" cy="26" rx="12" ry="10.5" fill="#FFB570" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="24" cy="29" rx="7" ry="5" fill="#FFF2DC"/>
+            <circle cx="19" cy="24" r="2" fill="{INK}"/><circle cx="29" cy="24" r="2" fill="{INK}"/>
+            <polygon points="22.5,26.5 25.5,26.5 24,28.5" fill="#FF7A9E"/>
+            <path d="M9 26 L15 26.5 M9 29 L15 28.5 M39 26 L33 26.5 M39 29 L33 28.5" stroke="{INK}" stroke-width="1.5" stroke-linecap="round"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_puppy"] = (
+        svg_to_pil(
+            f"""<ellipse cx="11" cy="25" rx="4.5" ry="9" transform="rotate(14 11 25)" fill="#A86D3B" stroke="{INK}" stroke-width="2.2"/>
+            <ellipse cx="37" cy="25" rx="4.5" ry="9" transform="rotate(-14 37 25)" fill="#A86D3B" stroke="{INK}" stroke-width="2.2"/>
+            <ellipse cx="24" cy="25" rx="11.5" ry="10.5" fill="#F2C68A" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="24" cy="29" rx="6.5" ry="4.5" fill="#FFF2DB"/>
+            <circle cx="19.5" cy="23.5" r="2" fill="{INK}"/><circle cx="28.5" cy="23.5" r="2" fill="{INK}"/>
+            <ellipse cx="24" cy="27.5" rx="2.6" ry="1.8" fill="{INK}"/>
+            <rect x="17" y="34" width="14" height="3.2" rx="1.6" fill="#FF5A78" stroke="{INK}" stroke-width="1.5"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_panda"] = (
+        svg_to_pil(
+            f"""<circle cx="14" cy="14" r="5" fill="#2B2438" stroke="{INK}" stroke-width="2"/>
+            <circle cx="34" cy="14" r="5" fill="#2B2438" stroke="{INK}" stroke-width="2"/>
+            <ellipse cx="24" cy="26" rx="12" ry="10.5" fill="#FFFFFF" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="18.5" cy="24" rx="3.4" ry="4" transform="rotate(-15 18.5 24)" fill="#2B2438"/>
+            <ellipse cx="29.5" cy="24" rx="3.4" ry="4" transform="rotate(15 29.5 24)" fill="#2B2438"/>
+            <circle cx="19" cy="23.5" r="1.2" fill="#FFFFFF"/><circle cx="29" cy="23.5" r="1.2" fill="#FFFFFF"/>
+            <ellipse cx="24" cy="28" rx="2.2" ry="1.5" fill="{INK}"/>
+            <circle cx="15" cy="28.5" r="2" fill="#FFB0C8" opacity="0.8"/><circle cx="33" cy="28.5" r="2" fill="#FFB0C8" opacity="0.8"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_fox"] = (
+        svg_to_pil(
+            f"""<polygon points="12,18 13,6 22,15" fill="#FF843D" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <polygon points="36,18 35,6 26,15" fill="#FF843D" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <ellipse cx="24" cy="26" rx="12" ry="10" fill="#FF843D" stroke="{INK}" stroke-width="2.4"/>
+            <path d="M13 27 Q24 22 35 27 Q32 36 24 36 Q16 36 13 27 Z" fill="#FFF4E6"/>
+            <circle cx="19" cy="24" r="1.9" fill="{INK}"/><circle cx="29" cy="24" r="1.9" fill="{INK}"/>
+            <circle cx="24" cy="28.5" r="2" fill="{INK}"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_frog"] = (
+        svg_to_pil(
+            f"""<circle cx="17" cy="16" r="5" fill="#7CE888" stroke="{INK}" stroke-width="2.2"/>
+            <circle cx="31" cy="16" r="5" fill="#7CE888" stroke="{INK}" stroke-width="2.2"/>
+            <ellipse cx="24" cy="27" rx="12.5" ry="9.5" fill="#7CE888" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="24" cy="30" rx="8.5" ry="5.5" fill="#D9FFD6"/>
+            <circle cx="17" cy="15.5" r="2.2" fill="{INK}"/><circle cx="31" cy="15.5" r="2.2" fill="{INK}"/>
+            <circle cx="17.6" cy="14.8" r="0.8" fill="#FFFFFF"/><circle cx="31.6" cy="14.8" r="0.8" fill="#FFFFFF"/>
+            <path d="M19 26 Q24 30 29 26" fill="none" stroke="{INK}" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="15" cy="26" r="2" fill="#FF9EBA" opacity="0.75"/><circle cx="33" cy="26" r="2" fill="#FF9EBA" opacity="0.75"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_owl"] = (
+        svg_to_pil(
+            f"""<polygon points="13,17 11,9 19,14" fill="#A582E8" stroke="{INK}" stroke-width="2"/>
+            <polygon points="35,17 37,9 29,14" fill="#A582E8" stroke="{INK}" stroke-width="2"/>
+            <ellipse cx="24" cy="25" rx="11.5" ry="11" fill="#A582E8" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="24" cy="30" rx="7" ry="5.5" fill="#EDE2FF"/>
+            <circle cx="19" cy="22" r="4.2" fill="#FFFDF5" stroke="{INK}" stroke-width="1.8"/>
+            <circle cx="29" cy="22" r="4.2" fill="#FFFDF5" stroke="{INK}" stroke-width="1.8"/>
+            <circle cx="19.5" cy="22" r="2" fill="{INK}"/><circle cx="28.5" cy="22" r="2" fill="{INK}"/>
+            <polygon points="22,25 26,25 24,28.5" fill="#FFB703" stroke="{INK}" stroke-width="1.5"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_star"] = (
+        svg_to_pil(
+            f"""<ellipse cx="24" cy="8" rx="7.5" ry="2.4" fill="none" stroke="#FFE46B" stroke-width="2.2"/>
+            <polygon points="24,11 27.6,19 36.2,19.8 29.6,25.6 31.6,34.2 24,29.6 16.4,34.2 18.4,25.6 11.8,19.8 20.4,19"
+                     fill="#FFD95E" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <circle cx="21" cy="22.5" r="1.7" fill="{INK}"/><circle cx="27" cy="22.5" r="1.7" fill="{INK}"/>
+            <path d="M22 25.5 Q24 27.5 26 25.5" fill="none" stroke="{INK}" stroke-width="1.8" stroke-linecap="round"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_penguin"] = (
+        svg_to_pil(
+            f"""<ellipse cx="24" cy="25" rx="11.5" ry="12" fill="#46587A" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="24" cy="27.5" rx="8" ry="8.5" fill="#F8FBFF"/>
+            <circle cx="19.5" cy="22" r="1.9" fill="{INK}"/><circle cx="28.5" cy="22" r="1.9" fill="{INK}"/>
+            <polygon points="21.5,24.5 26.5,24.5 24,27.5" fill="#FFB347" stroke="{INK}" stroke-width="1.4" stroke-linejoin="round"/>
+            <circle cx="16.5" cy="25" r="2" fill="#FF9EBA" opacity="0.8"/><circle cx="31.5" cy="25" r="2" fill="#FF9EBA" opacity="0.8"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_koala"] = (
+        svg_to_pil(
+            f"""<circle cx="12" cy="18" r="6" fill="#A9B3C9" stroke="{INK}" stroke-width="2.2"/>
+            <circle cx="12" cy="18" r="3" fill="#FFD8E4"/>
+            <circle cx="36" cy="18" r="6" fill="#A9B3C9" stroke="{INK}" stroke-width="2.2"/>
+            <circle cx="36" cy="18" r="3" fill="#FFD8E4"/>
+            <ellipse cx="24" cy="26" rx="11.5" ry="10.5" fill="#B8C2D8" stroke="{INK}" stroke-width="2.4"/>
+            <circle cx="19" cy="24" r="1.9" fill="{INK}"/><circle cx="29" cy="24" r="1.9" fill="{INK}"/>
+            <ellipse cx="24" cy="27.5" rx="2.8" ry="3.6" fill="#464B5E"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_bear"] = (
+        svg_to_pil(
+            f"""<circle cx="14" cy="15" r="4.8" fill="#D4956A" stroke="{INK}" stroke-width="2.1"/>
+            <circle cx="14" cy="15" r="2.2" fill="#FFE0C2"/>
+            <circle cx="34" cy="15" r="4.8" fill="#D4956A" stroke="{INK}" stroke-width="2.1"/>
+            <circle cx="34" cy="15" r="2.2" fill="#FFE0C2"/>
+            <ellipse cx="24" cy="26" rx="12" ry="10.5" fill="#D4956A" stroke="{INK}" stroke-width="2.4"/>
+            <ellipse cx="24" cy="29" rx="6" ry="4.5" fill="#FFE8D1"/>
+            <circle cx="19" cy="24" r="1.9" fill="{INK}"/><circle cx="29" cy="24" r="1.9" fill="{INK}"/>
+            <ellipse cx="24" cy="27.5" rx="2.2" ry="1.6" fill="{INK}"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_duck"] = (
+        svg_to_pil(
+            f"""<path d="M22 14 Q24 8 27 13" fill="none" stroke="#FFD94A" stroke-width="2.6" stroke-linecap="round"/>
+            <ellipse cx="24" cy="26" rx="11.5" ry="10.5" fill="#FFE366" stroke="{INK}" stroke-width="2.4"/>
+            <circle cx="19.5" cy="23.5" r="1.9" fill="{INK}"/><circle cx="28.5" cy="23.5" r="1.9" fill="{INK}"/>
+            <ellipse cx="24" cy="27.5" rx="4.2" ry="2.2" fill="#FF9240" stroke="{INK}" stroke-width="1.5"/>
+            <circle cx="15.5" cy="26.5" r="2" fill="#FF98B0" opacity="0.75"/><circle cx="32.5" cy="26.5" r="2" fill="#FF98B0" opacity="0.75"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_axolotl"] = (
+        svg_to_pil(
+            f"""<path d="M12 20 L6 16 M11 24 L5 24 M12 28 L6 31" stroke="#FF74A4" stroke-width="3" stroke-linecap="round"/>
+            <path d="M36 20 L42 16 M37 24 L43 24 M36 28 L42 31" stroke="#FF74A4" stroke-width="3" stroke-linecap="round"/>
+            <ellipse cx="24" cy="25" rx="12" ry="10" fill="#FFC2D9" stroke="{INK}" stroke-width="2.4"/>
+            <circle cx="19.5" cy="23.5" r="1.9" fill="{INK}"/><circle cx="28.5" cy="23.5" r="1.9" fill="{INK}"/>
+            <path d="M21 27 Q24 29.5 27 27" fill="none" stroke="{INK}" stroke-width="1.8" stroke-linecap="round"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_unicorn"] = (
+        svg_to_pil(
+            f"""<polygon points="24,6 21,16 27,16" fill="#FFD95E" stroke="{INK}" stroke-width="1.8" stroke-linejoin="round"/>
+            <polygon points="14,17 16,10 21,15" fill="#FFF7FC" stroke="{INK}" stroke-width="1.8"/>
+            <polygon points="34,17 32,10 27,15" fill="#FFF7FC" stroke="{INK}" stroke-width="1.8"/>
+            <ellipse cx="24" cy="26.5" rx="11.5" ry="10" fill="#FFF7FC" stroke="{INK}" stroke-width="2.4"/>
+            <path d="M16 17 Q24 14 32 17" fill="none" stroke="#FF8AC4" stroke-width="3" stroke-linecap="round"/>
+            <circle cx="19.5" cy="25" r="1.9" fill="{INK}"/><circle cx="28.5" cy="25" r="1.9" fill="{INK}"/>
+            <circle cx="16" cy="28" r="2" fill="#FFB3D6" opacity="0.8"/><circle cx="32" cy="28" r="2" fill="#FFB3D6" opacity="0.8"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_fairy"] = (
+        svg_to_pil(
+            f"""<ellipse cx="11" cy="23" rx="6" ry="4" transform="rotate(-22 11 23)" fill="#B8F2FF" stroke="{INK}" stroke-width="1.8"/>
+            <ellipse cx="37" cy="23" rx="6" ry="4" transform="rotate(22 37 23)" fill="#B8F2FF" stroke="{INK}" stroke-width="1.8"/>
+            <circle cx="24" cy="11" r="4" fill="#FFA8D2" stroke="{INK}" stroke-width="1.8"/>
+            <ellipse cx="24" cy="25" rx="10.5" ry="10" fill="#FFE6D4" stroke="{INK}" stroke-width="2.4"/>
+            <path d="M14 21 Q24 13 34 21" fill="#FFA8D2" stroke="{INK}" stroke-width="1.8"/>
+            <circle cx="20" cy="25" r="1.8" fill="{INK}"/><circle cx="28" cy="25" r="1.8" fill="{INK}"/>
+            <path d="M22 28 Q24 30 26 28" fill="none" stroke="{INK}" stroke-width="1.6" stroke-linecap="round"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+    sprites["critter_astronaut"] = (
+        svg_to_pil(
+            f"""<line x1="24" y1="6" x2="24" y2="11" stroke="{INK}" stroke-width="2"/>
+            <circle cx="24" cy="5.5" r="2.2" fill="#70E4FF" stroke="{INK}" stroke-width="1.5"/>
+            <ellipse cx="24" cy="25" rx="12" ry="11.5" fill="#F2F6FF" stroke="{INK}" stroke-width="2.4"/>
+            <rect x="15" y="19" width="18" height="11" rx="5.5" fill="#3B4B75" stroke="{INK}" stroke-width="1.8"/>
+            <circle cx="20" cy="24.5" r="1.7" fill="#9BF0FF"/><circle cx="28" cy="24.5" r="1.7" fill="#9BF0FF"/>
+            <path d="M22 27 Q24 28.5 26 27" fill="none" stroke="#9BF0FF" stroke-width="1.5" stroke-linecap="round"/>""",
+            48, 44,
+        ),
+        0.5, 0.5,
+    )
+
+    # Sky Chaser enemy (appears above 5,000m)
+    sprites["enemy_chaser"] = (
+        svg_to_pil(
+            f"""<path d="M12 24 C3 14, 2 28, 12 31 Z" fill="#8C366C" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <path d="M44 24 C53 14, 54 28, 44 31 Z" fill="#8C366C" stroke="{INK}" stroke-width="2.2" stroke-linejoin="round"/>
+            <polygon points="17,15 14,5 23,13" fill="#FF4D6D" stroke="{INK}" stroke-width="2" stroke-linejoin="round"/>
+            <polygon points="39,15 42,5 33,13" fill="#FF4D6D" stroke="{INK}" stroke-width="2" stroke-linejoin="round"/>
+            <ellipse cx="28" cy="27" rx="14" ry="12.5" fill="#5D2A5F" stroke="{INK}" stroke-width="2.6"/>
+            <ellipse cx="28" cy="30" rx="10" ry="7.5" fill="#7D3B7A" opacity="0.6"/>
+            <polygon points="19,21 25,24 20,27" fill="#FFE066" stroke="{INK}" stroke-width="1.5"/>
+            <polygon points="37,21 31,24 36,27" fill="#FFE066" stroke="{INK}" stroke-width="1.5"/>
+            <path d="M21 32 Q28 36 35 32" fill="none" stroke="#FF8FA3" stroke-width="2.2" stroke-linecap="round"/>
+            <polygon points="24,33 25.5,36 27,33" fill="#FFFFFF"/>
+            <polygon points="29,33 30.5,36 32,33" fill="#FFFFFF"/>""",
+            56, 52,
+        ),
+        0.5, 0.5,
+    )
     sprites["pickup_umbrella"] = (
         svg_to_pil(
             f"""<path d="M8 28 C10 10, 42 10, 44 28 Q35 23 26 28 Q17 23 8 28 Z" fill="#5ED684" stroke="{INK}" stroke-width="2.6" stroke-linejoin="round"/>
