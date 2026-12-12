@@ -108,6 +108,141 @@
 #define MUSHROOM_THEME  21
 
 /* ============================================================
+ * TUNING CONSTANTS
+ * Named design values. Prefer `static const`: it has a type, is
+ * visible to the debugger, and folds exactly like a literal. The
+ * macros above stay for capacities, bit masks and preprocessor
+ * tokens (array bounds, case labels, save flags).
+ * ============================================================ */
+
+/* Midnight Garden lighting (theme 20). */
+static const float NIGHT_MIN_VISIBLE  = 0.01f;
+static const float NIGHT_CULL_BEHIND  = 220.0f;
+static const float NIGHT_CULL_AHEAD   = 90.0f;
+
+static const float TOWER_CROWN_A      = 0.878f;
+static const float TOWER_CROWN_B      = 0.892f;
+static const float TOWER_GLOW_BASE    = 30.0f;
+static const float TOWER_GLOW_PER_H   = 0.10f;
+static const float TOWER_HALO_SCALE   = 0.86f;
+static const float TOWER_CORE_SCALE   = 0.38f;
+static const float TOWER_HALO_ALPHA   = 0.24f;
+static const float TOWER_CORE_ALPHA   = 0.72f;
+
+static const float LANTERN_PULSE_AMP  = 0.06f;
+static const float LANTERN_PULSE_HZ   = 2.3f;
+static const float LANTERN_HALO_W     = 100.0f;
+static const float LANTERN_HALO_H     = 90.0f;
+static const float LANTERN_HALO_ALPHA = 0.036f;
+static const float LANTERN_CORE_W     = 54.0f;
+static const float LANTERN_CORE_H     = 50.0f;
+static const float LANTERN_CORE_ALPHA = 0.10f;
+static const float LANTERN_POOL_W     = 40.0f;
+static const float LANTERN_POOL_H     = 88.0f;
+static const float LANTERN_POOL_DY    = 30.0f;
+static const float LANTERN_POOL_ALPHA = 0.040f;
+
+static const float LAMP_CULL_BEHIND   = 130.0f;
+static const float LAMP_POST_INSET    = 16.0f;
+static const float LAMP_HEAD_OFFSET   = 13.0f;
+static const float LAMP_HEAD_DY       = 36.0f;
+static const float LAMP_PULSE_BASE    = 0.90f;
+static const float LAMP_PULSE_AMP     = 0.10f;
+static const float LAMP_PULSE_HZ      = 1.9f;
+static const float LAMP_HALO_SIZE     = 52.0f;
+static const float LAMP_HALO_ALPHA    = 0.28f;
+static const float LAMP_CORE_SIZE     = 24.0f;
+static const float LAMP_CORE_ALPHA    = 0.95f;
+static const float LAMP_SHAFT_W       = 34.0f;
+static const float LAMP_SHAFT_H       = 46.0f;
+static const float LAMP_SHAFT_DY      = 15.0f;
+static const float LAMP_SHAFT_ALPHA   = 0.075f;
+static const float LAMP_POOL_H        = 16.0f;
+static const float LAMP_POOL_PAD      = 30.0f;
+static const float LAMP_POOL_ALPHA    = 0.18f;
+static const int   LAMP_FIREFLIES     = 2;
+static const float FIREFLY_ORBIT_BASE = 9.0f;
+static const float FIREFLY_ORBIT_AMP  = 4.5f;
+static const float FIREFLY_HALO_SIZE  = 22.0f;
+static const float FIREFLY_SPRITE_W   = 15.0f;
+static const float FIREFLY_SPRITE_H   = 13.0f;
+static const float FIREFLY_ALPHA      = 0.62f;
+
+static const int   NIGHT_MOTE_COUNT   = 16;
+static const float NIGHT_MOTE_SPAN_PAD = 150.0f;
+static const int   COMPANION_MOTES    = 5;
+static const float BIRD_CYCLE_S       = 15.0f;
+static const float BIRD_FLIGHT_S      = 5.2f;
+static const int   BIRD_FORMATION     = 3;
+
+/* Mushroom Hollow (theme 21) parallax grove and ledge decor. */
+static const float MUSHROOM_FAR_GAP       = 280.0f;
+static const float MUSHROOM_FAR_PARALLAX  = 0.18f;
+static const float MUSHROOM_FAR_TILE_W    = LOGICAL_W * 1.02f;
+static const float MUSHROOM_FAR_TILE_H    = 280.0f;
+static const float MUSHROOM_FAR_ALPHA     = 0.58f;
+static const float MUSHROOM_HERO_GAP      = 780.0f;
+static const float MUSHROOM_HERO_PARALLAX = 0.34f;
+static const float MUSHROOM_HERO_OFFSET   = 90.0f;
+static const float MUSHROOM_HERO_X_LEFT   = 0.22f;
+static const float MUSHROOM_HERO_X_RIGHT  = 0.78f;
+static const float MUSHROOM_HERO_W        = 170.0f;
+static const float MUSHROOM_HERO_H        = 225.0f;
+static const float MUSHROOM_HERO_ALPHA    = 0.86f;
+static const float MUSHROOM_DECO_ALPHA    = 0.92f;
+static const float MUSHROOM_CAP_W         = 28.0f;
+static const float MUSHROOM_CAP_H         = 26.0f;
+static const float MUSHROOM_FERN_W        = 31.0f;
+static const float MUSHROOM_FERN_H        = 22.0f;
+
+/* Near-camera petal/spore layer. */
+static const int   FOREGROUND_PETALS  = 10;
+static const float PETAL_SPAN_PAD     = 170.0f;
+static const float PETAL_RUSH_VY      = 520.0f;
+static const float PETAL_RUSH_RANGE   = 900.0f;
+static const float PETAL_VISIBLE_MIN  = 0.01f;
+static const float PETAL_BLOOM_DEPTH  = 0.78f;
+static const float PETAL_TRAIL_DEPTH  = 0.72f;
+
+/* Shared HUD/UI metrics. */
+static const float UI_BTN_RADIUS  = 15.0f;
+static const float UI_BTN_SMALL_RADIUS = 13.0f;
+static const float UI_BTN_BORDER  = 1.5f;
+static const float UI_CARD_RADIUS = 22.0f;
+static const float UI_CARD_BORDER = 2.0f;
+
+/* HUD palette. RGB is passed as three channels, so this is the
+   documented multi-token macro exception, not a `static const`. */
+#define UI_GOLD_RGB       0.99f, 0.78f, 0.30f
+#define UI_DARK_RGB       0.15f, 0.11f, 0.22f
+#define UI_PANEL_RGB      0.22f, 0.19f, 0.34f
+#define UI_LINE_RGB       0.42f, 0.36f, 0.58f
+#define UI_LINE_SOFT_RGB  0.38f, 0.32f, 0.52f
+#define UI_CREAM_RGB      0.98f, 0.96f, 0.92f
+#define UI_INK_RGB        0.10f, 0.08f, 0.17f
+#define UI_BTN_SHADOW_RGB 0.62f, 0.34f, 0.12f
+
+/* Hero face and body proportions shared by the local orb and LAN ghosts. */
+static const float FACE_EYE_DX     = 5.2f;
+static const float FACE_EYE_SIZE   = 8.6f;
+static const float FACE_CHEEK_DX   = 7.8f;
+static const float FACE_CHEEK_DY   = 3.8f;
+static const float FACE_CHEEK_H    = 5.2f;
+static const float FACE_MOUTH_DY   = 5.0f;
+static const float FACE_MOUTH_SIZE = 6.4f;
+static const float HERO_SPROUT_W   = 23.0f;
+static const float HERO_SPROUT_H   = 18.5f;
+static const float HERO_CHAR_SIZE  = 42.0f;
+
+/* World generation / pickup placement. */
+static const float PLAT_GAP_MAX        = 132.0f;
+static const float PLAT_MOVING_GAP_MAX = 116.0f;
+static const float PLAT_EDGE_MARGIN    = 8.0f;
+static const float PICKUP_LIFT         = 34.0f;
+static const float CAGE_LIFT           = 32.0f;
+static const float PORTAL_LIFT         = 40.0f;
+
+/* ============================================================
  * GPU ABI STRUCTS (matches shaders/bounce.slang)
  * ============================================================ */
 
@@ -1843,7 +1978,7 @@ static void spawn_next_platform(GameWorld *w) {
     int   season = season_at(height);
     if (season == NIGHT_THEME && rng_fx(w) < 0.38f) spawn_night_tower(w, w->next_plat_y);
     float gap    = 62.0f + diff * 42.0f + diff2 * 14.0f + rng_f(w) * (20.0f + diff * 14.0f);
-    if (gap > 132.0f) gap = 132.0f;
+    if (gap > PLAT_GAP_MAX) gap = PLAT_GAP_MAX;
     float pw     = fmaxf(54.0f - diff2 * 6.0f, 92.0f - diff * 30.0f);
 
     float r = rng_f(w);
@@ -1873,14 +2008,14 @@ static void spawn_next_platform(GameWorld *w) {
             }
         }
     }
-    if ((is_moving || is_elev) && gap > 116.0f) gap = 116.0f;
+    if ((is_moving || is_elev) && gap > PLAT_MOVING_GAP_MAX) gap = PLAT_MOVING_GAP_MAX;
 
     float max_dx = 172.0f - 0.28f * fmaxf(0.0f, gap - 80.0f);
     float delta  = (rng_f(w) * 2.0f - 1.0f) * max_dx;
     float cx     = w->safe_x + delta;
     if (cx < 0.0f) cx += LOGICAL_W;
     if (cx >= LOGICAL_W) cx -= LOGICAL_W;
-    float px     = clampf(cx - pw * 0.5f, 8.0f, LOGICAL_W - pw - 8.0f);
+    float px     = clampf(cx - pw * 0.5f, PLAT_EDGE_MARGIN, LOGICAL_W - pw - PLAT_EDGE_MARGIN);
 
     if (is_spring) {
         add_spring_v(w, px, w->next_plat_y, pw, 0u);
@@ -1925,58 +2060,58 @@ static void spawn_next_platform(GameWorld *w) {
     int32_t max_hp = world_max_lives(w);
     bool placed_pickup = false;
     if (force_coin) {
-        pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         placed_pickup = true;
     } else if (w->lives < max_hp && !is_spring && w->life_cd == 0 && rng_f(w) < (w->lives == 1 ? 0.16f : 0.09f)) {
-        pickup_push(cols_power(&w->hearts), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->hearts), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->life_cd = 10;
         placed_pickup = true;
     } else if (!is_spring && height > 1200.0f && rng_f(w) < 0.045f && w->cages.count < CAP_CAGES) {
         /* Caged cute animal / character encounter on platform! */
-        pickup_push(cols_power(&w->cages), w, w->safe_x, w->next_plat_y - 32.0f);
+        pickup_push(cols_power(&w->cages), w, w->safe_x, w->next_plat_y - CAGE_LIFT);
         placed_pickup = true;
     } else if (!is_spring && height > 3500.0f && w->umbrella_cd == 0 && rng_f(w) < (season == 2 ? 0.08f : 0.032f)) {
-        pickup_push(cols_power(&w->umbrellas), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->umbrellas), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->umbrella_cd = 22;
         placed_pickup = true;
     } else if (height > 3000.0f && w->clover_cd == 0 && rng_f(w) < 0.032f) {
-        pickup_push(cols_power(&w->clovers), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->clovers), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->clover_cd = 24;
         placed_pickup = true;
     } else if (!is_spring && height > 5500.0f && w->angry_cd == 0 && rng_f(w) < 0.022f) {
-        pickup_push(cols_power(&w->chilis), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->chilis), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->angry_cd = 34;
         placed_pickup = true;
     } else if (!is_spring && height > 4000.0f && w->giant_cd == 0 && rng_f(w) < 0.035f) {
-        pickup_push(cols_power(&w->giants), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->giants), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->giant_cd = 24;
         placed_pickup = true;
     } else if (height > 3000.0f && w->magnet_cd == 0 && rng_f(w) < 0.042f) {
-        pickup_push(cols_power(&w->magnets), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->magnets), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->magnet_cd = 24;
         placed_pickup = true;
     } else if (height > 20000.0f && rng_f(w) < 0.022f) {
-        pickup_push(cols_power(&w->chests), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->chests), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         placed_pickup = true;
     } else if (height > 90000.0f && rng_f(w) < 0.015f) {
-        pickup_push(cols_power(&w->portals), w, w->safe_x, w->next_plat_y - 40.0f);
+        pickup_push(cols_power(&w->portals), w, w->safe_x, w->next_plat_y - PORTAL_LIFT);
         placed_pickup = true;
     } else if (height > 35000.0f && w->moon_cd == 0 && rng_f(w) < 0.03f) {
-        pickup_push(cols_power(&w->moons), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->moons), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->moon_cd = 24;
         placed_pickup = true;
     } else if (rng_f(w) < 0.02f) {
-        if (rng_f(w) < 0.5f) pickup_push(cols_power(&w->notes_up), w, w->safe_x, w->next_plat_y - 34.0f);
-        else                 pickup_push(cols_power(&w->notes_down), w, w->safe_x, w->next_plat_y - 34.0f);
+        if (rng_f(w) < 0.5f) pickup_push(cols_power(&w->notes_up), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
+        else                 pickup_push(cols_power(&w->notes_down), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         placed_pickup = true;
     } else if (rng_f(w) < 0.13f) {
-        pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->coins_tbl), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         placed_pickup = true;
     } else if (rng_f(w) < 0.24f) {
-        pickup_push(cols_gems(&w->gems), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_gems(&w->gems), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         placed_pickup = true;
     } else if (!is_spring && height > 600.0f && w->shield_cd == 0 && rng_f(w) < 0.055f) {
-        pickup_push(cols_power(&w->shields), w, w->safe_x, w->next_plat_y - 34.0f);
+        pickup_push(cols_power(&w->shields), w, w->safe_x, w->next_plat_y - PICKUP_LIFT);
         w->shield_cd = 18;
         placed_pickup = true;
     }
@@ -2006,7 +2141,7 @@ static void spawn_next_platform(GameWorld *w) {
         float cw   = fmaxf(52.0f, pw - 4.0f);
         float c_cx = w->safe_x + LOGICAL_W * (0.38f + 0.24f * rng_f(w));
         if (c_cx >= LOGICAL_W) c_cx -= LOGICAL_W;
-        float c_px = clampf(c_cx - cw * 0.5f, 8.0f, LOGICAL_W - cw - 8.0f);
+        float c_px = clampf(c_cx - cw * 0.5f, PLAT_EDGE_MARGIN, LOGICAL_W - cw - PLAT_EDGE_MARGIN);
         float c_py = w->next_plat_y - gap * (0.38f + 0.24f * rng_f(w));
         if (fabsf((c_px + cw * 0.5f) - w->safe_x) > pw * 0.75f) {
             float br = rng_f(w);
@@ -2016,15 +2151,15 @@ static void spawn_next_platform(GameWorld *w) {
             if (!placed_pickup) {
                 float pr = rng_f(w);
                 if (height > 20000.0f && pr < 0.08f) {
-                    pickup_push(cols_power(&w->chests), w, c_px + cw * 0.5f, c_py - 34.0f);
+                    pickup_push(cols_power(&w->chests), w, c_px + cw * 0.5f, c_py - PICKUP_LIFT);
                 } else if (height > 8000.0f && pr < 0.06f && w->angry_cd == 0) {
-                    pickup_push(cols_power(&w->chilis), w, c_px + cw * 0.5f, c_py - 34.0f);
+                    pickup_push(cols_power(&w->chilis), w, c_px + cw * 0.5f, c_py - PICKUP_LIFT);
                     w->angry_cd = 34;
                 } else if (height > 8000.0f && pr < 0.22f && w->shield_cd == 0) {
-                    pickup_push(cols_power(&w->shields), w, c_px + cw * 0.5f, c_py - 34.0f);
+                    pickup_push(cols_power(&w->shields), w, c_px + cw * 0.5f, c_py - PICKUP_LIFT);
                     w->shield_cd = 20;
                 } else if (pr < 0.48f) {
-                    pickup_push(cols_gems(&w->gems), w, c_px + cw * 0.5f, c_py - 34.0f);
+                    pickup_push(cols_gems(&w->gems), w, c_px + cw * 0.5f, c_py - PICKUP_LIFT);
                 }
             }
         }
@@ -6444,39 +6579,37 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
        readable silhouette without a wall of overdraw. */
     int bg_theme = theme_at_m(fmaxf(0.0f, -rcam_y * 0.1f));
     if (bg_theme == MUSHROOM_THEME) {
-        const float far_gap = 280.0f;
-        float far_start = fmodf(-0.18f * rcam_y, far_gap);
-        if (far_start < 0.0f) far_start += far_gap;
+        float far_start = fmodf(-MUSHROOM_FAR_PARALLAX * rcam_y, MUSHROOM_FAR_GAP);
+        if (far_start < 0.0f) far_start += MUSHROOM_FAR_GAP;
         for (int k = -1; k <= 2; k++) {
-            float sy = far_start + (float)k * far_gap;
+            float sy = far_start + (float)k * MUSHROOM_FAR_GAP;
             push_sprite(&batch_world, sp_bg_far,
                         LOGICAL_W * 0.5f, rcam_y + sy,
-                        LOGICAL_W * 1.02f, 280.0f,
-                        1.0f, 1.0f, 1.0f, 0.58f, 0.0f);
+                        MUSHROOM_FAR_TILE_W, MUSHROOM_FAR_TILE_H,
+                        1.0f, 1.0f, 1.0f, MUSHROOM_FAR_ALPHA, 0.0f);
         }
-        const float hero_gap = 780.0f;
-        float hero_start = fmodf(-0.34f * rcam_y + 90.0f, hero_gap);
-        if (hero_start < 0.0f) hero_start += hero_gap;
+        float hero_start = fmodf(-MUSHROOM_HERO_PARALLAX * rcam_y + MUSHROOM_HERO_OFFSET, MUSHROOM_HERO_GAP);
+        if (hero_start < 0.0f) hero_start += MUSHROOM_HERO_GAP;
         for (int k = -1; k <= 1; k++) {
-            float sy = hero_start + (float)k * hero_gap;
+            float sy = hero_start + (float)k * MUSHROOM_HERO_GAP;
             /* Frame the center lane: landmarks alternate left/right so the
                menu hero and the climb path stay clear. */
-            float hx = LOGICAL_W * ((k & 1) ? 0.78f : 0.22f);
+            float hx = LOGICAL_W * ((k & 1) ? MUSHROOM_HERO_X_RIGHT : MUSHROOM_HERO_X_LEFT);
             push_sprite(&batch_world, sp_bg_hero,
                         hx, rcam_y + sy,
-                        170.0f, 225.0f,
-                        1.0f, 1.0f, 1.0f, 0.86f, 0.0f);
+                        MUSHROOM_HERO_W, MUSHROOM_HERO_H,
+                        1.0f, 1.0f, 1.0f, MUSHROOM_HERO_ALPHA, 0.0f);
         }
     }
 
     /* Midnight skyline: dark lantern towers sit behind every platform and
        scroll with the world, so the night biome reads as a place you climb
        through rather than a tinted skybox. */
-    if (night_mask > 0.01f) {
+    if (night_mask > NIGHT_MIN_VISIBLE) {
         for (uint32_t ti = 0; ti < w->towers.count; ti++) {
             float ty = w->towers.y[ti];
             float th = w->towers.h[ti];
-            if (ty - th > rcam_y + w->logical_h + 90.0f || ty < rcam_y - 220.0f) continue;
+            if (ty - th > rcam_y + w->logical_h + NIGHT_CULL_AHEAD || ty < rcam_y - NIGHT_CULL_BEHIND) continue;
             uint8_t tv = w->towers.variant[ti];
             const mu_sprite_rect *tsp = (tv & 1u) ? sp_tower_b : sp_tower_a;
             float tw = w->towers.w[ti] * ((tv & 0x80u) ? -1.0f : 1.0f);
@@ -6508,8 +6641,9 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 bool cap = (hsh & 4) != 0;
                 push_sprite(&batch_world, cap ? sp_deco_shroom : sp_deco_fern,
                             w->solid.x[i] + dx, py + 1.0f,
-                            cap ? 28.0f : 31.0f, cap ? 26.0f : 22.0f,
-                            1.0f, 1.0f, 1.0f, alpha * 0.92f, 0.0f);
+                            cap ? MUSHROOM_CAP_W : MUSHROOM_FERN_W,
+                            cap ? MUSHROOM_CAP_H : MUSHROOM_FERN_H,
+                            1.0f, 1.0f, 1.0f, alpha * MUSHROOM_DECO_ALPHA, 0.0f);
             }
         }
     }
@@ -6724,40 +6858,46 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
        the existing quarter-resolution bloom supplies the falloff: lantern
        tower crowns, the hero's warm hand-lantern, fireflies and a rare
        flight of spirit birds. */
-    if (night_mask > 0.01f && w->mode != MODE_GAMEOVER) {
+    if (night_mask > NIGHT_MIN_VISIBLE && w->mode != MODE_GAMEOVER) {
         float t  = w->time;
         float nm = night_mask;
 
         for (uint32_t ti = 0; ti < w->towers.count; ti++) {
             float ty = w->towers.y[ti], th = w->towers.h[ti];
-            if (ty - th > rcam_y + w->logical_h + 90.0f || ty < rcam_y - 220.0f) continue;
+            if (ty - th > rcam_y + w->logical_h + NIGHT_CULL_AHEAD || ty < rcam_y - NIGHT_CULL_BEHIND) continue;
             uint8_t tv = w->towers.variant[ti];
-            float head_f = (tv & 1u) ? 0.878f : 0.892f;
+            float head_f = (tv & 1u) ? TOWER_CROWN_A : TOWER_CROWN_B;
             float hy = ty - th * head_f;
             float pulse = 0.82f + 0.18f * sinf(t * 1.35f + (float)ti * 1.7f);
-            float gsz = 30.0f + th * 0.10f;
+            float gsz = TOWER_GLOW_BASE + th * TOWER_GLOW_PER_H;
             float gr = (tv & 1u) ? 0.55f : 1.00f;
             float gg = (tv & 1u) ? 0.86f : 0.72f;
             float gb = (tv & 1u) ? 1.00f : 0.38f;
-            push_sprite(&batch_world, sp_glow, w->towers.x[ti], hy, gsz * 0.86f, gsz * 0.86f,
-                        gr, gg, gb, 0.24f * nm * pulse, 0);
-            push_sprite(&batch_world, sp_glow, w->towers.x[ti], hy, gsz * 0.38f, gsz * 0.38f,
-                        1.0f, 0.95f, 0.82f, 0.72f * nm * pulse, 0);
+            push_sprite(&batch_world, sp_glow, w->towers.x[ti], hy,
+                        gsz * TOWER_HALO_SCALE, gsz * TOWER_HALO_SCALE,
+                        gr, gg, gb, TOWER_HALO_ALPHA * nm * pulse, 0);
+            push_sprite(&batch_world, sp_glow, w->towers.x[ti], hy,
+                        gsz * TOWER_CORE_SCALE, gsz * TOWER_CORE_SCALE,
+                        1.0f, 0.95f, 0.82f, TOWER_CORE_ALPHA * nm * pulse, 0);
         }
 
         /* The hero carries a small warm lantern: wide ambient halo, bright
            core, and a soft pool of light underfoot. */
-        float np = 0.94f + 0.06f * sinf(t * 2.3f);
-        push_sprite(&batch_world, sp_glow, rbx, rby, 100.0f * np, 90.0f * np,
-                    1.0f, 0.68f, 0.32f, 0.036f * nm, 0);
-        push_sprite(&batch_world, sp_glow, rbx, rby, 54.0f * np, 50.0f * np,
-                    1.0f, 0.86f, 0.52f, 0.10f * nm, 0);
-        push_sprite(&batch_world, sp_glow, rbx, rby + 30.0f, 40.0f, 88.0f,
-                    1.0f, 0.66f, 0.28f, 0.040f * nm, 0);
+        float np = (1.0f - LANTERN_PULSE_AMP) + LANTERN_PULSE_AMP * sinf(t * LANTERN_PULSE_HZ);
+        push_sprite(&batch_world, sp_glow, rbx, rby,
+                    LANTERN_HALO_W * np, LANTERN_HALO_H * np,
+                    1.0f, 0.68f, 0.32f, LANTERN_HALO_ALPHA * nm, 0);
+        push_sprite(&batch_world, sp_glow, rbx, rby,
+                    LANTERN_CORE_W * np, LANTERN_CORE_H * np,
+                    1.0f, 0.86f, 0.52f, LANTERN_CORE_ALPHA * nm, 0);
+        push_sprite(&batch_world, sp_glow, rbx, rby + LANTERN_POOL_DY,
+                    LANTERN_POOL_W, LANTERN_POOL_H,
+                    1.0f, 0.66f, 0.28f, LANTERN_POOL_ALPHA * nm, 0);
         if (wrap_on) {
             float wx = (rbx < LOGICAL_W * 0.5f) ? rbx + LOGICAL_W : rbx - LOGICAL_W;
-            push_sprite(&batch_world, sp_glow, wx, rby, 100.0f * np, 90.0f * np,
-                        1.0f, 0.68f, 0.32f, 0.036f * nm, 0);
+            push_sprite(&batch_world, sp_glow, wx, rby,
+                        LANTERN_HALO_W * np, LANTERN_HALO_H * np,
+                        1.0f, 0.68f, 0.32f, LANTERN_HALO_ALPHA * nm, 0);
         }
 
         /* Lamppost light: a warm crown, a soft shaft falling to the ledge and
@@ -6768,48 +6908,48 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float py0 = w->solid.y[pi];
             float px  = w->solid.x[pi] + w->solid.w[pi] * 0.5f;
             float py  = py0 + w->solid.dip[pi];
-            if (py < rcam_y - 130.0f || py > rcam_y + w->logical_h + 90.0f) continue;
+            if (py < rcam_y - LAMP_CULL_BEHIND || py > rcam_y + w->logical_h + NIGHT_CULL_AHEAD) continue;
             int hsh = (int)(py0 * 0.173f) ^ (int)(px * 0.371f);
             if ((hsh & 1) == 0) continue;
             float side   = (hsh & 2) ? 1.0f : -1.0f;
-            float post_x = px + side * (w->solid.w[pi] * 0.5f - 16.0f);
-            float head_x = post_x - side * 13.0f;
-            float head_y = py + 1.0f - 36.0f;
-            float pulse  = 0.90f + 0.10f * sinf(t * 1.9f + py0 * 0.01f);
+            float post_x = px + side * (w->solid.w[pi] * 0.5f - LAMP_POST_INSET);
+            float head_x = post_x - side * LAMP_HEAD_OFFSET;
+            float head_y = py + 1.0f - LAMP_HEAD_DY;
+            float pulse  = LAMP_PULSE_BASE + LAMP_PULSE_AMP * sinf(t * LAMP_PULSE_HZ + py0 * 0.01f);
             /* The lamp is the light source: a layered spherical halo, a hot
                core and a pool bright enough to bloom. */
             push_sprite(&batch_world, sp_glow, head_x, head_y,
-                        52.0f * pulse, 52.0f * pulse,
-                        1.0f, 0.80f, 0.44f, 0.28f * nm, 0);
-            push_sprite(&batch_world, sp_glow, head_x, head_y, 24.0f, 24.0f,
-                        1.0f, 0.97f, 0.82f, 0.95f * nm * pulse, 0);
-            push_sprite_rot(&batch_world, sp_glow, head_x, py - 15.0f,
-                            34.0f, 46.0f, 0.0f,
-                            1.0f, 0.68f, 0.30f, 0.075f * nm, 0);
+                        LAMP_HALO_SIZE * pulse, LAMP_HALO_SIZE * pulse,
+                        1.0f, 0.80f, 0.44f, LAMP_HALO_ALPHA * nm, 0);
+            push_sprite(&batch_world, sp_glow, head_x, head_y, LAMP_CORE_SIZE, LAMP_CORE_SIZE,
+                        1.0f, 0.97f, 0.82f, LAMP_CORE_ALPHA * nm * pulse, 0);
+            push_sprite_rot(&batch_world, sp_glow, head_x, py - LAMP_SHAFT_DY,
+                            LAMP_SHAFT_W, LAMP_SHAFT_H, 0.0f,
+                            1.0f, 0.68f, 0.30f, LAMP_SHAFT_ALPHA * nm, 0);
             push_sprite(&batch_world, sp_glow, px, py + 1.5f,
-                        w->solid.w[pi] + 30.0f, 16.0f,
-                        1.0f, 0.82f, 0.48f, 0.18f * nm, 0);
+                        w->solid.w[pi] + LAMP_POOL_PAD, LAMP_POOL_H,
+                        1.0f, 0.82f, 0.48f, LAMP_POOL_ALPHA * nm, 0);
             /* A pair of fireflies orbits every lamp, so the light has life. */
-            for (int q = 0; q < 2; q++) {
+            for (int q = 0; q < LAMP_FIREFLIES; q++) {
                 float qs  = (float)q * 2.4f + py0 * 0.031f;
                 float ang = t * (0.85f + 0.30f * (float)q) + qs;
-                float rr  = 9.0f + 4.5f * sinf(t * 1.3f + qs);
+                float rr  = FIREFLY_ORBIT_BASE + FIREFLY_ORBIT_AMP * sinf(t * 1.3f + qs);
                 float qx  = head_x + cosf(ang) * rr;
                 float qy  = head_y + sinf(ang * 0.9f + qs) * rr * 0.82f;
                 float fl  = 0.45f + 0.55f * sinf(t * 2.1f + qs * 2.0f);
-                float qa  = 0.62f * nm * (0.55f + 0.45f * fl);
-                push_sprite(&batch_world, sp_glow, qx, qy, 22.0f, 22.0f,
+                float qa  = FIREFLY_ALPHA * nm * (0.55f + 0.45f * fl);
+                push_sprite(&batch_world, sp_glow, qx, qy, FIREFLY_HALO_SIZE, FIREFLY_HALO_SIZE,
                             0.62f, 1.0f, 0.36f, qa * 0.30f, 0);
                 push_sprite_rot(&batch_world, sp_firefly, qx, qy,
-                                15.0f, 13.0f, sinf(t * 0.9f + qs) * 0.4f,
+                                FIREFLY_SPRITE_W, FIREFLY_SPRITE_H, sinf(t * 0.9f + qs) * 0.4f,
                                 0.82f, 1.0f, 0.60f, qa, 0);
             }
         }
 
         /* Fireflies. Screen-space so they feel close to the camera; the
            three-pulse flicker makes the field breathe instead of glitter. */
-        float span = w->logical_h + 150.0f;
-        for (int f = 0; f < 16; f++) {
+        float span = w->logical_h + NIGHT_MOTE_SPAN_PAD;
+        for (int f = 0; f < NIGHT_MOTE_COUNT; f++) {
             float seed = (float)f * 2.399963f;
             float spd  = 5.0f + (float)(f % 4) * 2.2f;
             float fy   = fmodf(seed * 83.0f + t * spd - rcam_y * 0.10f, span);
@@ -6838,7 +6978,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
 
         /* A loose swarm of companion fireflies circles the hero's lantern,
            tying the warm light to something alive. */
-        for (int f = 0; f < 5; f++) {
+        for (int f = 0; f < COMPANION_MOTES; f++) {
             float seed = (float)f * 2.1f;
             float ang  = t * (0.55f + 0.12f * (float)f) + seed * 2.3f;
             float rad  = 30.0f + 20.0f * sinf(t * 0.9f + seed);
@@ -6859,13 +6999,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         }
 
         /* Spirit birds: one small V of light crosses every ~15 seconds. */
-        float bcyc = fmodf(t + 4.0f, 15.0f);
-        if (bcyc < 5.2f) {
-            float bp   = bcyc / 5.2f;
+        float bcyc = fmodf(t + 4.0f, BIRD_CYCLE_S);
+        if (bcyc < BIRD_FLIGHT_S) {
+            float bp   = bcyc / BIRD_FLIGHT_S;
             float ease = bp * bp * (3.0f - 2.0f * bp);
             float fx0  = lerpf(-80.0f, LOGICAL_W + 80.0f, ease);
             float fy0  = rcam_y + w->logical_h * 0.30f + 26.0f * sinf(bp * 3.4f);
-            for (int k = 0; k < 3; k++) {
+            for (int k = 0; k < BIRD_FORMATION; k++) {
                 float fk = (float)k;
                 float bx = fx0 - fk * 36.0f + 6.0f * sinf(t * 1.6f + fk);
                 float by = fy0 + fk * 15.0f + 4.0f * sinf(t * 2.0f + fk * 1.7f);
@@ -6943,20 +7083,20 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 if (ceq == 0u) {
                     emit_orb(bv, &bv_cnt, MAX_BLOB_VERTS, bx, rby, rx, ry, tilt, is_angry ? 1.0f : 0.0f, w->save.mochi_tint);
                     push_sprite_rot(&batch_world, sp_sprout, bx + sn_t * (ry * 0.84f), rby - cs_t * (ry * 0.84f),
-                                    23.0f * big_f, 18.5f * big_f, tilt + w->sprout_ang, 1, 1, 1, 1.0f, 0);
+                                    HERO_SPROUT_W * big_f, HERO_SPROUT_H * big_f, tilt + w->sprout_ang, 1, 1, 1, 1.0f, 0);
                 } else {
-                    float ch_sz = 42.0f * big_f;
+                    float ch_sz = HERO_CHAR_SIZE * big_f;
                     push_sprite_rot(&batch_world, mu_atlas_rect(&as->atlas, as->char_spr[ceq]), bx, rby, ch_sz * w->squash_x, ch_sz * w->squash_y, tilt, 1, 1, 1, 1.0f, is_angry ? 0.25f : 0.0f);
                 }
                 if (w->umbrella_t > 0.0f && (w->umbrella_t >= 2.0f || fmodf(w->umbrella_t, 0.22f) > 0.08f)) {
                     push_sprite_rot(&batch_world, sp_umb_open, bx, rby - ry * 1.15f, 52.0f * big_f, 36.0f * big_f, tilt * 0.5f, 1, 1, 1, 0.96f, 0);
                 }
                 float ex = bx + gaze_x, ey = rby - 1.5f + gaze_y;
-                push_sprite_rot(&batch_world, sp_cheek, ex - 7.8f * w->squash_x * big_f, ey + 3.8f * w->squash_y * big_f, 8.6f * big_f, 5.2f * big_f, tilt, 1, 1, 1, 0.90f, 0);
-                push_sprite_rot(&batch_world, sp_cheek, ex + 7.8f * w->squash_x * big_f, ey + 3.8f * w->squash_y * big_f, 8.6f * big_f, 5.2f * big_f, tilt, 1, 1, 1, 0.90f, 0);
-                push_sprite_rot(&batch_world, sp_eye,   ex - 5.2f * w->squash_x * big_f, ey, 8.6f * eye_sc * big_f, 8.6f * eye_sc * big_f, tilt + brow_l, 1, 1, 1, 1.0f, 0);
-                push_sprite_rot(&batch_world, sp_eye,   ex + 5.2f * w->squash_x * big_f, ey, 8.6f * eye_sc * big_f, 8.6f * eye_sc * big_f, tilt + brow_r, 1, 1, 1, 1.0f, 0);
-                push_sprite_rot(&batch_world, sp_mouth, ex, ey + 5.0f * w->squash_y * big_f, 6.4f * (1.0f + 0.12f * panic) * big_f, 6.4f * (1.0f + 0.12f * panic) * big_f, tilt, 1, 1, 1, 0.95f, 0);
+                push_sprite_rot(&batch_world, sp_cheek, ex - FACE_CHEEK_DX * w->squash_x * big_f, ey + FACE_CHEEK_DY * w->squash_y * big_f, FACE_EYE_SIZE * big_f, FACE_CHEEK_H * big_f, tilt, 1, 1, 1, 0.90f, 0);
+                push_sprite_rot(&batch_world, sp_cheek, ex + FACE_CHEEK_DX * w->squash_x * big_f, ey + FACE_CHEEK_DY * w->squash_y * big_f, FACE_EYE_SIZE * big_f, FACE_CHEEK_H * big_f, tilt, 1, 1, 1, 0.90f, 0);
+                push_sprite_rot(&batch_world, sp_eye,   ex - FACE_EYE_DX * w->squash_x * big_f, ey, FACE_EYE_SIZE * eye_sc * big_f, FACE_EYE_SIZE * eye_sc * big_f, tilt + brow_l, 1, 1, 1, 1.0f, 0);
+                push_sprite_rot(&batch_world, sp_eye,   ex + FACE_EYE_DX * w->squash_x * big_f, ey, FACE_EYE_SIZE * eye_sc * big_f, FACE_EYE_SIZE * eye_sc * big_f, tilt + brow_r, 1, 1, 1, 1.0f, 0);
+                push_sprite_rot(&batch_world, sp_mouth, ex, ey + FACE_MOUTH_DY * w->squash_y * big_f, FACE_MOUTH_SIZE * (1.0f + 0.12f * panic) * big_f, FACE_MOUTH_SIZE * (1.0f + 0.12f * panic) * big_f, tilt, 1, 1, 1, 0.95f, 0);
                 draw_hero_cosmetics(&batch_world, as, w, false, bx, rby, rx, ry, tilt, 1.0f);
             }
             if (w->shield_t > 0.0f && (w->shield_t >= 2.0f || fmodf(w->shield_t, 0.24f) > 0.09f)) {
@@ -7001,16 +7141,16 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                     emit_orb(bv, &bv_cnt, MAX_BLOB_VERTS, bx2, gy, BALL_R, BALL_R, rtilt, 0.0f, r->tint);
                     push_sprite_rot(&batch_world, sp_sprout,
                                     bx2 + sinf(rtilt) * (BALL_R * 0.84f), gy - cosf(rtilt) * (BALL_R * 0.84f),
-                                    23.0f, 18.5f, rtilt, 1, 1, 1, 0.9f, 0);
+                                    HERO_SPROUT_W, HERO_SPROUT_H, rtilt, 1, 1, 1, 0.9f, 0);
                 } else {
-                    push_sprite_rot(&batch_world, mu_atlas_rect(&as->atlas, as->char_spr[rceq]), bx2, gy, 42.0f, 42.0f,
+                    push_sprite_rot(&batch_world, mu_atlas_rect(&as->atlas, as->char_spr[rceq]), bx2, gy, HERO_CHAR_SIZE, HERO_CHAR_SIZE,
                                     rtilt, 1, 1, 1, 0.85f, 0);
                 }
-                push_sprite_rot(&batch_world, sp_r_cheek, ex - 7.8f, ey + 3.8f, 8.6f, 5.2f, rtilt, 1, 1, 1, 0.85f, 0);
-                push_sprite_rot(&batch_world, sp_r_cheek, ex + 7.8f, ey + 3.8f, 8.6f, 5.2f, rtilt, 1, 1, 1, 0.85f, 0);
-                push_sprite_rot(&batch_world, sp_r_eye, ex - 5.2f, ey, 8.6f, 8.6f, rtilt, 1, 1, 1, 0.9f, 0);
-                push_sprite_rot(&batch_world, sp_r_eye, ex + 5.2f, ey, 8.6f, 8.6f, rtilt, 1, 1, 1, 0.9f, 0);
-                push_sprite_rot(&batch_world, sp_r_mouth, ex, ey + 5.0f, 6.4f, 6.4f, rtilt, 1, 1, 1, 0.9f, 0);
+                push_sprite_rot(&batch_world, sp_r_cheek, ex - FACE_CHEEK_DX, ey + FACE_CHEEK_DY, FACE_EYE_SIZE, FACE_CHEEK_H, rtilt, 1, 1, 1, 0.85f, 0);
+                push_sprite_rot(&batch_world, sp_r_cheek, ex + FACE_CHEEK_DX, ey + FACE_CHEEK_DY, FACE_EYE_SIZE, FACE_CHEEK_H, rtilt, 1, 1, 1, 0.85f, 0);
+                push_sprite_rot(&batch_world, sp_r_eye, ex - FACE_EYE_DX, ey, FACE_EYE_SIZE, FACE_EYE_SIZE, rtilt, 1, 1, 1, 0.9f, 0);
+                push_sprite_rot(&batch_world, sp_r_eye, ex + FACE_EYE_DX, ey, FACE_EYE_SIZE, FACE_EYE_SIZE, rtilt, 1, 1, 1, 0.9f, 0);
+                push_sprite_rot(&batch_world, sp_r_mouth, ex, ey + FACE_MOUTH_DY, FACE_MOUTH_SIZE, FACE_MOUTH_SIZE, rtilt, 1, 1, 1, 0.9f, 0);
             }
         }
     }
@@ -7039,10 +7179,10 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                      pr = 0.58f; pg = 1.00f; pb = 0.82f; fvis = 0.55f; break; /* Spores */
             default: fvis = 0.0f; break;
         }
-        if (fvis > 0.01f && petals_on) {
-            float span = w->logical_h + 170.0f;
-            float rush = clampf((-w->vy - 520.0f) / 900.0f, 0.0f, 1.0f);
-            for (int i = 0; i < 10; i++) {
+        if (fvis > PETAL_VISIBLE_MIN && petals_on) {
+            float span = w->logical_h + PETAL_SPAN_PAD;
+            float rush = clampf((-w->vy - PETAL_RUSH_VY) / PETAL_RUSH_RANGE, 0.0f, 1.0f);
+            for (int i = 0; i < FOREGROUND_PETALS; i++) {
                 float seed  = (float)i * 1.731f + 0.37f;
                 float depth = 0.38f + 0.62f * fmodf(seed * 3.1f, 1.0f);
                 float fy    = fmodf(seed * 211.0f + w->time * (24.0f + depth * 72.0f) - rcam_y * 0.04f, span);
@@ -7054,13 +7194,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 float rot   = w->time * (0.35f + depth * 0.85f) * ((i & 1) ? 1.0f : -1.0f) + seed;
                 float a     = (0.20f + 0.32f * depth) * fvis;
                 float wy    = rcam_y - 85.0f + fy;
-                if (depth > 0.78f) {
+                if (depth > PETAL_BLOOM_DEPTH) {
                     push_sprite(&batch_world, sp_glow, fx, wy, sz * 2.6f, sz * 2.1f,
                                 pr, pg, pb, a * 0.13f, 0.0f);
                 }
                 push_sprite_rot(&batch_world, sp_petal, fx, wy, sz, sz * 0.92f, rot,
                                 pr, pg, pb, a, 0.0f);
-                if (depth > 0.72f) {
+                if (depth > PETAL_TRAIL_DEPTH) {
                     /* short motion echo sells the near-camera speed */
                     float trail = (24.0f + depth * 72.0f) * 0.05f * (1.0f + rush);
                     push_sprite_rot(&batch_world, sp_petal, fx, wy + trail, sz * 1.03f, sz * 0.88f,
@@ -7096,7 +7236,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
 
         int32_t max_hp = world_max_lives(w);
         Rect hpill = { 158.0f * uis, ui->safe_top + 4.0f * uis, (18.0f + 18.0f * (float)max_hp) * uis, 30.0f * uis };
-        push_sdf_box(&batch_world, hpill, 15.0f * uis, 1.5f * uis, 0.14f, 0.10f, 0.22f, 0.72f, 0.44f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, hpill, UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, 0.14f, 0.10f, 0.22f, 0.72f, 0.44f, 0.36f, 0.58f);
         for (int h = 0; h < max_hp; h++) {
             float hx  = hpill.x + (17.0f + 18.0f * (float)h) * uis;
             float hy  = hpill.y + 15.0f * uis;
@@ -7108,8 +7248,8 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float ba = save_btn_alpha(&w->save);
             float la = w->btn_l_down ? fminf(1.0f, ba + 0.25f) : ba;
             float ra = w->btn_r_down ? fminf(1.0f, ba + 0.25f) : ba;
-            push_sdf_box(&batch_world, ui->btn_ctrl_l, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, la * 0.72f, 0.99f, 0.78f, 0.30f);
-            push_sdf_box(&batch_world, ui->btn_ctrl_r, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, ra * 0.72f, 0.99f, 0.78f, 0.30f);
+            push_sdf_box(&batch_world, ui->btn_ctrl_l, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, la * 0.72f, UI_GOLD_RGB);
+            push_sdf_box(&batch_world, ui->btn_ctrl_r, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, ra * 0.72f, UI_GOLD_RGB);
             push_sprite(&batch_world, sp_btn_l, ui->btn_ctrl_l.x + ui->btn_ctrl_l.w * 0.5f, ui->btn_ctrl_l.y + ui->btn_ctrl_l.h * 0.5f, 38.0f * uis, 38.0f * uis, 1, 1, 1, la, 0.0f);
             push_sprite(&batch_world, sp_btn_r, ui->btn_ctrl_r.x + ui->btn_ctrl_r.w * 0.5f, ui->btn_ctrl_r.y + ui->btn_ctrl_r.h * 0.5f, 38.0f * uis, 38.0f * uis, 1, 1, 1, ra, 0.0f);
         }
@@ -7118,17 +7258,17 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float ba = save_btn_alpha(&w->save);
             float ja = ready ? fminf(1.0f, ba + 0.25f) : (ba * 0.48f);
             push_sdf_box(&batch_world, ui->btn_jump_help, 18.0f * uis, 2.0f * uis,
-                         0.15f, 0.11f, 0.22f, ja * 0.78f,
+                         UI_DARK_RGB, ja * 0.78f,
                          ready ? 0.48f : 0.42f, ready ? 0.95f : 0.38f, ready ? 0.72f : 0.52f);
         }
 
         if (w->mode == MODE_PLAYING) {
-            push_sdf_box(&batch_world, ui->btn_sound, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
-            push_sdf_box(&batch_world, ui->btn_pause, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.62f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_sound, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.62f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_pause, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.62f, 0.36f, 0.30f, 0.48f);
             const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
             const mu_sprite_rect *ic_ps  = spr_rect(as, SPR_ICO_PAUSE);
-            push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
-            push_sprite(&batch_world, ic_ps,  ui->btn_pause.x + ui->btn_pause.w * 0.5f, ui->btn_pause.y + ui->btn_pause.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+            push_sprite(&batch_world, ic_snd, ui->btn_sound.x + ui->btn_sound.w * 0.5f, ui->btn_sound.y + ui->btn_sound.h * 0.5f, 22.0f * uis, 22.0f * uis, UI_CREAM_RGB, 0.96f, 0.0f);
+            push_sprite(&batch_world, ic_ps,  ui->btn_pause.x + ui->btn_pause.w * 0.5f, ui->btn_pause.y + ui->btn_pause.h * 0.5f, 22.0f * uis, 22.0f * uis, UI_CREAM_RGB, 0.96f, 0.0f);
         }
 
         if (w->combo >= 3) {
@@ -7138,7 +7278,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float sx_badge = 14.0f * uis;
 #endif
             Rect badge = { sx_badge, ui->safe_top + 75.0f * uis, 108.0f * uis, 26.0f * uis };
-            push_sdf_box(&batch_world, badge, 13.0f * uis, 1.5f * uis, 0.98f, 0.78f, 0.30f, 0.98f, 0.15f, 0.11f, 0.22f);
+            push_sdf_box(&batch_world, badge, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, 0.98f, 0.78f, 0.30f, 0.98f, UI_DARK_RGB);
         }
 
         {
@@ -7146,26 +7286,26 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float bar_x = sw - 134.0f * uis;
             if (w->angry_t > 0.01f) {
                 float bar_y = ui->safe_top + (52.0f + 32.0f * (float)bar_slot++) * uis;
-                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.92f, 0.30f, 0.22f, 0.94f, 0.15f, 0.11f, 0.22f);
+                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, 0.92f, 0.30f, 0.22f, 0.94f, UI_DARK_RGB);
                 float af = clampf(w->angry_t / 4.0f, 0.0f, 1.0f);
                 push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * af, 3.0f * uis }, 1.5f * uis, 0, 1.0f, 0.88f, 0.42f, 0.96f, 0, 0, 0);
             }
             if (w->shield_t > 0.01f) {
                 float bar_y = ui->safe_top + (52.0f + 32.0f * (float)bar_slot++) * uis;
-                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.85f, 0.62f, 0.18f, 0.94f, 0.15f, 0.11f, 0.22f);
+                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, 0.85f, 0.62f, 0.18f, 0.94f, UI_DARK_RGB);
                 float sf = clampf(w->shield_t / 9.0f, 0.0f, 1.0f);
                 push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * sf, 3.0f * uis }, 1.5f * uis, 0, 1.0f, 0.96f, 0.72f, 0.96f, 0, 0, 0);
             }
             if (w->magnet_t > 0.01f) {
                 float bar_y = ui->safe_top + (52.0f + 32.0f * (float)bar_slot++) * uis;
-                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.22f, 0.60f, 0.86f, 0.94f, 0.15f, 0.11f, 0.22f);
+                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, 0.22f, 0.60f, 0.86f, 0.94f, UI_DARK_RGB);
                 float mf = clampf(w->magnet_t / 9.0f, 0.0f, 1.0f);
                 push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * mf, 3.0f * uis }, 1.5f * uis, 0, 0.72f, 0.96f, 1.0f, 0.96f, 0, 0, 0);
             }
             if (w->chaser_active) {
                 float bar_y = ui->safe_top + (52.0f + 32.0f * (float)bar_slot++) * uis;
                 float pulse = 0.75f + 0.25f * sinf(w->time * 12.0f);
-                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.78f * pulse, 0.16f, 0.34f, 0.95f, 1.0f, 0.75f, 0.45f);
+                push_sdf_box(&batch_world, (Rect){ bar_x, bar_y, 120.0f * uis, 26.0f * uis }, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, 0.78f * pulse, 0.16f, 0.34f, 0.95f, 1.0f, 0.75f, 0.45f);
                 float cf = clampf(w->chaser_t / 12.5f, 0.0f, 1.0f);
                 push_sdf_box(&batch_world, (Rect){ bar_x + 4.0f * uis, bar_y + 20.0f * uis, 112.0f * uis * cf, 3.0f * uis }, 1.5f * uis, 0, 1.0f, 0.82f, 0.40f, 0.96f, 0, 0, 0);
             }
@@ -7181,9 +7321,9 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float bw_ui = (w->banner_kind == 1) ? 168.0f * uis : 228.0f * uis;
             Rect  bpill = { (sw - bw_ui) * 0.5f, ui->safe_top + 98.0f * uis - slide, bw_ui, 30.0f * uis };
             if (w->banner_kind == 1) {
-                push_sdf_box(&batch_world, bpill, 15.0f * uis, 1.8f * uis, 0.99f, 0.78f, 0.30f, 0.98f * bf, 0.15f, 0.11f, 0.22f * bf);
+                push_sdf_box(&batch_world, bpill, 15.0f * uis, 1.8f * uis, UI_GOLD_RGB, 0.98f * bf, UI_DARK_RGB * bf);
             } else {
-                push_sdf_box(&batch_world, bpill, 15.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.80f * bf, 0.38f, 0.32f, 0.54f * bf);
+                push_sdf_box(&batch_world, bpill, UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.80f * bf, 0.38f, 0.32f, 0.54f * bf);
             }
         }
 
@@ -7196,7 +7336,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 for (int k = 0; k < 6; k++) {
                     bool hi = (k == 5 && w->dbg_god);
                     push_sdf_box(&batch_world, ui->dbg_cmds[k], 8.0f * uis, 1.2f * uis,
-                                 hi ? 0.99f : 0.15f, hi ? 0.78f : 0.11f, hi ? 0.30f : 0.22f, 0.88f, 0.42f, 0.36f, 0.58f);
+                                 hi ? 0.99f : 0.15f, hi ? 0.78f : 0.11f, hi ? 0.30f : 0.22f, 0.88f, UI_LINE_RGB);
                 }
             }
         }
@@ -7205,28 +7345,28 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
 
     if (!mui_owns && w->mode == MODE_START) {
         if (!w->tut_open && !w->shop_open) {
-            push_sdf_box(&batch_world, ui->btn_ctrl_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
-            push_sdf_box(&batch_world, ui->btn_wrap_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
-            push_sdf_box(&batch_world, ui->btn_sound_top, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_ctrl_top, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_wrap_top, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, ui->btn_sound_top, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.60f, 0.36f, 0.30f, 0.48f);
             const mu_sprite_rect *ic_snd = spr_rect(as, save_muted(&w->save) ? SPR_ICO_SOUND_OFF : SPR_ICO_SOUND_ON);
-            push_sprite(&batch_world, ic_snd, ui->btn_sound_top.x + ui->btn_sound_top.w * 0.5f, ui->btn_sound_top.y + ui->btn_sound_top.h * 0.5f, 22.0f * uis, 22.0f * uis, 0.98f, 0.96f, 0.92f, 0.96f, 0.0f);
+            push_sprite(&batch_world, ic_snd, ui->btn_sound_top.x + ui->btn_sound_top.w * 0.5f, ui->btn_sound_top.y + ui->btn_sound_top.h * 0.5f, 22.0f * uis, 22.0f * uis, UI_CREAM_RGB, 0.96f, 0.0f);
             Rect hb = ui->btn_help;
             if (w->pressed_btn == 25) hb.y += 1.5f * uis;
-            push_sdf_box(&batch_world, hb, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.99f, 0.78f, 0.30f);
+            push_sdf_box(&batch_world, hb, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.60f, UI_GOLD_RGB);
             Rect sb2 = ui->btn_shop;
             if (w->pressed_btn == 26) sb2.y += 1.5f * uis;
-            push_sdf_box(&batch_world, sb2, 13.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.60f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, sb2, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_DARK_RGB, 0.60f, 0.36f, 0.30f, 0.48f);
             push_sprite(&batch_world, sp_coin, sb2.x + 13.5f * uis, sb2.y + sb2.h * 0.5f, 18.0f * uis, 18.0f * uis, 1, 1, 1, 1.0f, 0.0f);
         }
 
         float p_dy = (w->pressed_btn == 1) ? 3.5f * uis : 0.0f;
         Rect bsh  = ui->btn_play; bsh.y  += 5.0f * uis;
         Rect pbtn = ui->btn_play; pbtn.y += p_dy;
-        push_sdf_box(&batch_world, bsh,  18.0f * uis, 0.0f,       0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
-        push_sdf_box(&batch_world, pbtn, 18.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+        push_sdf_box(&batch_world, bsh,  18.0f * uis, 0.0f,       UI_BTN_SHADOW_RGB, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, pbtn, 18.0f * uis, 2.0f * uis, UI_GOLD_RGB, 1.0f, UI_DARK_RGB);
 
         Rect leg = { (sw - 332.0f * uis) * 0.5f, sh * 0.525f, 332.0f * uis, 82.0f * uis };
-        push_sdf_box(&batch_world, leg, 16.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.78f, 0.36f, 0.30f, 0.48f);
+        push_sdf_box(&batch_world, leg, 16.0f * uis, 1.5f * uis, UI_DARK_RGB, 0.78f, 0.36f, 0.30f, 0.48f);
         const mu_sprite_rect *leg_sp[4] = { sp_solid_a, sp_spring, sp_moving, sp_crumble };
         for (int k = 0; k < 4; k++) {
             float lx = leg.x + (44.0f + 81.0f * (float)k) * uis;
@@ -7241,7 +7381,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         if (w->save.count > 0u) {
             float card_h = (44.0f + 26.0f * (float)w->save.count) * uis;
             Rect hs = { (sw - 280.0f * uis) * 0.5f, sh * 0.65f, 280.0f * uis, card_h };
-            push_sdf_box(&batch_world, hs, 16.0f * uis, 1.5f * uis, 0.15f, 0.11f, 0.22f, 0.76f, 0.36f, 0.30f, 0.48f);
+            push_sdf_box(&batch_world, hs, 16.0f * uis, 1.5f * uis, UI_DARK_RGB, 0.76f, 0.36f, 0.30f, 0.48f);
         }
 
         for (int s = 0; s < COS_SLOT_COUNT; s++) {
@@ -7249,19 +7389,19 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             if (w->pressed_btn == 20 + s) r.y += 1.5f * uis;
             bool worn = w->save.equipped[s] != COS_NONE;
             push_sdf_box(&batch_world, r, 10.0f * uis, 1.2f * uis,
-                         0.22f, 0.19f, 0.34f, 0.92f,
+                         UI_PANEL_RGB, 0.92f,
                          worn ? 0.99f : 0.42f, worn ? 0.78f : 0.36f, worn ? 0.30f : 0.58f);
         }
 
         if (w->tut_open) {
             Rect tc = ui->tut_card;
             push_sdf_box(&batch_world, (Rect){ 0.0f, 0.0f, sw, sh }, 0.0f, 0.0f, 0.08f, 0.06f, 0.15f, 0.62f, 0, 0, 0);
-            push_sdf_box(&batch_world, tc, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.96f, 0.38f, 0.32f, 0.52f);
+            push_sdf_box(&batch_world, tc, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, 0.96f, UI_LINE_SOFT_RGB);
             float tb_dy = (w->pressed_btn == 24) ? 3.5f * uis : 0.0f;
             Rect tbsh = ui->btn_tut; tbsh.y += 5.0f * uis;
             Rect tbtn = ui->btn_tut; tbtn.y += tb_dy;
-            push_sdf_box(&batch_world, tbsh, 15.0f * uis, 0.0f, 0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
-            push_sdf_box(&batch_world, tbtn, 15.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+            push_sdf_box(&batch_world, tbsh, 15.0f * uis, 0.0f, UI_BTN_SHADOW_RGB, 1.0f, 0, 0, 0);
+            push_sdf_box(&batch_world, tbtn, 15.0f * uis, 2.0f * uis, UI_GOLD_RGB, 1.0f, UI_DARK_RGB);
             const mu_sprite_rect *tut_sp[5] = { sp_sprout, sp_solid_a, sp_spring, sp_gem, sp_crumble };
             for (int k = 0; k < 5; k++) {
                 float ry = tc.y + (86.0f + 44.0f * (float)k) * uis;
@@ -7276,20 +7416,20 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         if (w->shop_open) {
             Rect sc2 = ui->shop_card;
             push_sdf_box(&batch_world, (Rect){ 0.0f, 0.0f, sw, sh }, 0.0f, 0.0f, 0.08f, 0.06f, 0.15f, 0.62f, 0, 0, 0);
-            push_sdf_box(&batch_world, sc2, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.96f, 0.38f, 0.32f, 0.52f);
+            push_sdf_box(&batch_world, sc2, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, 0.96f, UI_LINE_SOFT_RGB);
             for (int t = 0; t < 6; t++) {
                 Rect r = ui->shop_tab_btn[t];
                 bool act = (w->shop_tab == (uint8_t)t);
                 push_sdf_box(&batch_world, r, 8.0f * uis, 1.2f * uis,
                              act ? 0.99f : 0.22f, act ? 0.78f : 0.19f, act ? 0.30f : 0.34f, 0.95f,
-                             0.42f, 0.36f, 0.58f);
+                             UI_LINE_RGB);
             }
             if (w->shop_tab == 5u) {
                 Rect lr = ui->shop_life_up;
                 if (w->pressed_btn == 39) lr.y += 1.5f * uis;
                 bool can_up = w->save.max_lives_up < 3u;
                 push_sdf_box(&batch_world, lr, 12.0f * uis, 1.5f * uis,
-                             0.22f, 0.19f, 0.34f, 0.92f,
+                             UI_PANEL_RGB, 0.92f,
                              can_up ? 0.99f : 0.42f, can_up ? 0.48f : 0.36f, can_up ? 0.52f : 0.58f);
                 push_sprite(&batch_world, sp_heart, lr.x + 24.0f * uis, lr.y + lr.h * 0.5f, 22.0f * uis, 22.0f * uis, 1, 1, 1, 1.0f, 0.0f);
             } else {
@@ -7314,62 +7454,62 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                         sr    = mu_atlas_rect(&as->atlas, as->cos_spr[cos_idx]);
                     }
                     push_sdf_box(&batch_world, r, 10.0f * uis, 1.5f * uis,
-                                 0.22f, 0.19f, 0.34f, 0.92f,
+                                 UI_PANEL_RGB, 0.92f,
                                  worn ? 0.99f : owned ? 0.52f : 0.42f,
                                  worn ? 0.78f : owned ? 0.92f : 0.36f,
                                  worn ? 0.30f : owned ? 0.68f : 0.58f);
                     push_sprite(&batch_world, sr, r.x + r.w * 0.5f, r.y + 42.0f * uis, 40.0f * uis, 34.0f * uis, 1, 1, 1, 1.0f, 0.0f);
                 }
-                push_sdf_box(&batch_world, ui->shop_prev, 10.0f * uis, 1.2f * uis, 0.22f, 0.19f, 0.34f, 0.94f, 0.42f, 0.36f, 0.58f);
-                push_sdf_box(&batch_world, ui->shop_next, 10.0f * uis, 1.2f * uis, 0.22f, 0.19f, 0.34f, 0.94f, 0.42f, 0.36f, 0.58f);
+                push_sdf_box(&batch_world, ui->shop_prev, 10.0f * uis, 1.2f * uis, UI_PANEL_RGB, 0.94f, UI_LINE_RGB);
+                push_sdf_box(&batch_world, ui->shop_next, 10.0f * uis, 1.2f * uis, UI_PANEL_RGB, 0.94f, UI_LINE_RGB);
             }
             float sh_dy = (w->pressed_btn == 27) ? 3.5f * uis : 0.0f;
             Rect shsh = ui->shop_close; shsh.y += 5.0f * uis;
             Rect shbtn = ui->shop_close; shbtn.y += sh_dy;
-            push_sdf_box(&batch_world, shsh, 15.0f * uis, 0.0f, 0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
-            push_sdf_box(&batch_world, shbtn, 15.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+            push_sdf_box(&batch_world, shsh, 15.0f * uis, 0.0f, UI_BTN_SHADOW_RGB, 1.0f, 0, 0, 0);
+            push_sdf_box(&batch_world, shbtn, 15.0f * uis, 2.0f * uis, UI_GOLD_RGB, 1.0f, UI_DARK_RGB);
         }
 #ifdef MUGFX_DIAGNOSTICS
         if (!w->tut_open && !w->shop_open)
         push_sdf_box(&batch_world, (Rect){ 74.0f * uis, ui->safe_top + 64.0f * uis, 118.0f * uis, 24.0f * uis },
-                     11.0f * uis, 1.2f * uis, 0.15f, 0.11f, 0.22f, 0.72f, 0.99f, 0.78f, 0.30f);
+                     11.0f * uis, 1.2f * uis, UI_DARK_RGB, 0.72f, UI_GOLD_RGB);
 #endif
     } else if (!mui_owns && w->mode == MODE_PAUSED) {
         Rect card = { (sw - 296.0f * uis) * 0.5f, sh * 0.19f, 296.0f * uis, 500.0f * uis };
-        push_sdf_box(&batch_world, card, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.94f, 0.38f, 0.32f, 0.52f);
+        push_sdf_box(&batch_world, card, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, 0.94f, UI_LINE_SOFT_RGB);
         Rect rsh = ui->btn_resume; rsh.y += 4.0f * uis;
-        push_sdf_box(&batch_world, rsh,                   15.0f * uis, 0,          0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
-        push_sdf_box(&batch_world, ui->btn_resume,        15.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
-        push_sdf_box(&batch_world, ui->btn_restart,       15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_sound_modal,   15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_wrap_modal,    15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_ctrl_modal,    15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_opacity_modal, 15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_menu,          15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, rsh,                   15.0f * uis, 0,          UI_BTN_SHADOW_RGB, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, ui->btn_resume,        15.0f * uis, 2.0f * uis, UI_GOLD_RGB, 1.0f, UI_DARK_RGB);
+        push_sdf_box(&batch_world, ui->btn_restart,       UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_sound_modal,   UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_wrap_modal,    UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_ctrl_modal,    UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_opacity_modal, UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_menu,          UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
     } else if (!mui_owns && w->mode == MODE_GAMEOVER) {
         float hs_h = (w->save.count > 0u) ? (44.0f + 24.0f * (float)w->save.count) * uis : 0.0f;
         float go_y = sh * 0.16f, hs_y = sh * 0.55f;
         float go_h = (w->save.count > 0u) ? ((hs_y - go_y) + hs_h + 24.0f * uis) : 330.0f * uis;
-        push_sdf_box(&batch_world, (Rect){ (sw - 316.0f * uis) * 0.5f, go_y, 316.0f * uis, go_h }, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.92f, 0.38f, 0.32f, 0.52f);
+        push_sdf_box(&batch_world, (Rect){ (sw - 316.0f * uis) * 0.5f, go_y, 316.0f * uis, go_h }, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, 0.92f, UI_LINE_SOFT_RGB);
         if (w->is_new_best) {
-            push_sdf_box(&batch_world, (Rect){ (sw - 178.0f * uis) * 0.5f, sh * 0.255f, 178.0f * uis, 26.0f * uis }, 13.0f * uis, 1.5f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+            push_sdf_box(&batch_world, (Rect){ (sw - 178.0f * uis) * 0.5f, sh * 0.255f, 178.0f * uis, 26.0f * uis }, UI_BTN_SMALL_RADIUS * uis, UI_BTN_BORDER * uis, UI_GOLD_RGB, 1.0f, UI_DARK_RGB);
         }
         Rect bsh = ui->btn_replay; bsh.y += 5.0f * uis;
-        push_sdf_box(&batch_world, bsh, 18.0f * uis, 0,          0.62f, 0.34f, 0.12f, 1.0f, 0, 0, 0);
-        push_sdf_box(&batch_world, ui->btn_replay, 18.0f * uis, 2.0f * uis, 0.99f, 0.78f, 0.30f, 1.0f, 0.15f, 0.11f, 0.22f);
+        push_sdf_box(&batch_world, bsh, 18.0f * uis, 0,          UI_BTN_SHADOW_RGB, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, ui->btn_replay, 18.0f * uis, 2.0f * uis, UI_GOLD_RGB, 1.0f, UI_DARK_RGB);
         Rect msh = ui->btn_menu_go; msh.y += 5.0f * uis;
-        push_sdf_box(&batch_world, msh, 18.0f * uis, 0,          0.10f, 0.08f, 0.17f, 1.0f, 0, 0, 0);
-        push_sdf_box(&batch_world, ui->btn_menu_go, 18.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, msh, 18.0f * uis, 0,          UI_INK_RGB, 1.0f, 0, 0, 0);
+        push_sdf_box(&batch_world, ui->btn_menu_go, 18.0f * uis, 1.5f * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
         if (w->save.count > 0u) {
-            push_sdf_box(&batch_world, (Rect){ (sw - 266.0f * uis) * 0.5f, hs_y, 266.0f * uis, hs_h }, 14.0f * uis, 1.5f * uis, 0.10f, 0.08f, 0.17f, 0.84f, 0.28f, 0.24f, 0.40f);
+            push_sdf_box(&batch_world, (Rect){ (sw - 266.0f * uis) * 0.5f, hs_y, 266.0f * uis, hs_h }, 14.0f * uis, 1.5f * uis, UI_INK_RGB, 0.84f, 0.28f, 0.24f, 0.40f);
         }
     } else if (w->mode == MODE_NET_LOBBY) {
         Rect card = { (sw - 330.0f * uis) * 0.5f, sh * 0.13f, 330.0f * uis, sh * 0.76f };
-        push_sdf_box(&batch_world, card, 22.0f * uis, 2.0f * uis, 0.15f, 0.11f, 0.22f, 0.94f, 0.38f, 0.32f, 0.52f);
-        push_sdf_box(&batch_world, ui->btn_net_host,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_net_scan,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_net_dist,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
-        push_sdf_box(&batch_world, ui->btn_net_time,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, card, UI_CARD_RADIUS * uis, UI_CARD_BORDER * uis, UI_DARK_RGB, 0.94f, UI_LINE_SOFT_RGB);
+        push_sdf_box(&batch_world, ui->btn_net_host,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_net_scan,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_net_dist,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
+        push_sdf_box(&batch_world, ui->btn_net_time,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
         if (w->net.role == MU_NET_ROLE_SCAN) {
             uint32_t hc = mu_net_host_count(&w->net);
             if (hc > 4u) hc = 4u;
@@ -7382,11 +7522,11 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         }
         {
             bool can_start = (w->net.role == MU_NET_ROLE_HOST && w->remote_count >= 1u);
-            push_sdf_box(&batch_world, ui->btn_net_start, 15.0f * uis, 1.5f * uis,
+            push_sdf_box(&batch_world, ui->btn_net_start, UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis,
                          can_start ? 0.99f : 0.22f, can_start ? 0.78f : 0.19f, can_start ? 0.30f : 0.34f,
-                         1.0f, 0.42f, 0.36f, 0.58f);
+                         1.0f, UI_LINE_RGB);
         }
-        push_sdf_box(&batch_world, ui->btn_net_back,  15.0f * uis, 1.5f * uis, 0.22f, 0.19f, 0.34f, 1.0f, 0.42f, 0.36f, 0.58f);
+        push_sdf_box(&batch_world, ui->btn_net_back,  UI_BTN_RADIUS * uis, UI_BTN_BORDER * uis, UI_PANEL_RGB, 1.0f, UI_LINE_RGB);
     }
 
     uint32_t ui_atlas_count = (batch_world.count / 4u) - ui_atlas_start;
@@ -7458,7 +7598,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
 #else
             float stx = 68.0f * uis;
 #endif
-            push_text(&batch_world, as, buf, stx, ui->safe_top + 80.0f * uis, 14.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+            push_text(&batch_world, as, buf, stx, ui->safe_top + 80.0f * uis, 14.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
         }
         {
             int bar_slot = 0;
@@ -7468,7 +7608,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             }
             if (w->shield_t > 0.01f) {
                 float ty = ui->safe_top + (54.0f + 32.0f * (float)bar_slot++) * uis;
-                push_text(&batch_world, as, "SHIELD", sw - 74.0f * uis, ty, 12.5f * uis, 0, 0.15f, 0.11f, 0.22f, 0.98f, false);
+                push_text(&batch_world, as, "SHIELD", sw - 74.0f * uis, ty, 12.5f * uis, 0, UI_DARK_RGB, 0.98f, false);
             }
             if (w->magnet_t > 0.01f) {
                 float ty = ui->safe_top + (54.0f + 32.0f * (float)bar_slot++) * uis;
@@ -7487,7 +7627,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             float bf    = clampf(w->banner_t * 2.4f, 0.0f, 1.0f);
             float slide = (1.0f - clampf((2.2f - w->banner_t) * 5.0f, 0.0f, 1.0f)) * 10.0f * uis;
             float by_ui = ui->safe_top + 105.0f * uis - slide;
-            if (w->banner_kind == 1) push_text(&batch_world, as, w->banner_text, sw * 0.5f, by_ui, 16.5f * uis, 0, 0.15f, 0.11f, 0.22f, bf, false);
+            if (w->banner_kind == 1) push_text(&batch_world, as, w->banner_text, sw * 0.5f, by_ui, 16.5f * uis, 0, UI_DARK_RGB, bf, false);
             else                     push_text(&batch_world, as, w->banner_text, sw * 0.5f, by_ui + 1.0f * uis, 14.5f * uis, 0, 1.0f, 0.96f, 0.88f, bf, false);
         }
         if (w->mode == MODE_PLAYING && w->touch_hint_a > 0.02f) {
@@ -7534,14 +7674,14 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
       if (!w->tut_open && !w->shop_open) {
         push_text(&batch_world, as, save_btn_ctrl(&w->save) ? "BTNS" : "DRAG",
                   ui->btn_ctrl_top.x + ui->btn_ctrl_top.w * 0.5f, ui->btn_ctrl_top.y + 13.0f * uis,
-                  13.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+                  13.5f * uis, 0, UI_CREAM_RGB, 0.96f, false);
         push_text(&batch_world, as, save_wrap(&w->save) ? "WRAP: ON" : "WRAP: OFF",
                   ui->btn_wrap_top.x + ui->btn_wrap_top.w * 0.5f, ui->btn_wrap_top.y + 14.0f * uis,
-                  13.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+                  13.5f * uis, 0, UI_CREAM_RGB, 0.96f, false);
         push_text(&batch_world, as, "BOUNCE UP", sw * 0.5f, sh * 0.11f, 52.0f * uis, 0, 1.0f, 0.99f, 0.95f, 1.0f, true);
         push_text(&batch_world, as, "Climb the sunlit sky. Don't fall.", sw * 0.5f, sh * 0.195f, 16.0f * uis, 0, 1.0f, 0.97f, 0.92f, 0.92f, true);
         float p_dy = (w->pressed_btn == 1) ? 3.5f * uis : 0.0f;
-        push_text(&batch_world, as, "PLAY", sw * 0.5f, ui->btn_play.y + 17.0f * uis + p_dy, 26.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        push_text(&batch_world, as, "PLAY", sw * 0.5f, ui->btn_play.y + 17.0f * uis + p_dy, 26.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
 
         const char *labels[4] = { "Solid", "Spring", "Moving", "Fragile" };
         float leg_x0 = (sw - 332.0f * uis) * 0.5f;
@@ -7579,10 +7719,10 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         if (!w->tut_open && !w->shop_open) {
             Rect hb = ui->btn_help;
             if (w->pressed_btn == 25) hb.y += 1.5f * uis;
-            push_text(&batch_world, as, "?", hb.x + hb.w * 0.5f, hb.y + 9.0f * uis, 24.0f * uis, 0, 0.99f, 0.78f, 0.30f, 1.0f, false);
+            push_text(&batch_world, as, "?", hb.x + hb.w * 0.5f, hb.y + 9.0f * uis, 24.0f * uis, 0, UI_GOLD_RGB, 1.0f, false);
             Rect sb3 = ui->btn_shop;
             if (w->pressed_btn == 26) sb3.y += 1.5f * uis;
-            push_text(&batch_world, as, "SHOP", sb3.x + sb3.w * 0.5f + 8.0f * uis, sb3.y + 14.0f * uis, 13.5f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+            push_text(&batch_world, as, "SHOP", sb3.x + sb3.w * 0.5f + 8.0f * uis, sb3.y + 14.0f * uis, 13.5f * uis, 0, UI_CREAM_RGB, 0.96f, false);
         } else if (w->tut_open) {
             Rect tc = ui->tut_card;
             push_text(&batch_world, as, "HOW TO PLAY", sw * 0.5f, tc.y + 16.0f * uis, 24.0f * uis, 0, 1.0f, 0.99f, 0.95f, 1.0f, true);
@@ -7603,7 +7743,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                       12.5f * uis, 0, 0.82f, 0.80f, 0.92f, 0.95f, false);
             float tb_dy = (w->pressed_btn == 24) ? 3.5f * uis : 0.0f;
             push_text(&batch_world, as, save_tutorial_done(&w->save) ? "GOT IT!" : "PLAY!",
-                      sw * 0.5f, ui->btn_tut.y + 13.0f * uis + tb_dy, 20.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+                      sw * 0.5f, ui->btn_tut.y + 13.0f * uis + tb_dy, 20.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
         }
         if (w->shop_open) {
             Rect sc3 = ui->shop_card;
@@ -7666,22 +7806,22 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 int pages = (TAB_COUNTS[w->shop_tab] + 7) / 8;
                 push_text(&batch_world, as, "< PREV", ui->shop_prev.x + ui->shop_prev.w * 0.5f, ui->shop_prev.y + 10.0f * uis, 11.5f * uis, 0, 0.96f, 0.95f, 0.98f, 0.96f, false);
                 snprintf(buf, sizeof buf, "%d / %d", (int)w->shop_page + 1, pages);
-                push_text(&batch_world, as, buf, sw * 0.5f, ui->shop_prev.y + 10.0f * uis, 13.0f * uis, 0, 0.98f, 0.96f, 0.92f, 0.96f, false);
+                push_text(&batch_world, as, buf, sw * 0.5f, ui->shop_prev.y + 10.0f * uis, 13.0f * uis, 0, UI_CREAM_RGB, 0.96f, false);
                 push_text(&batch_world, as, "NEXT >", ui->shop_next.x + ui->shop_next.w * 0.5f, ui->shop_next.y + 10.0f * uis, 11.5f * uis, 0, 0.96f, 0.95f, 0.98f, 0.96f, false);
             }
             float sh_dy2 = (w->pressed_btn == 27) ? 3.5f * uis : 0.0f;
-            push_text(&batch_world, as, "CLOSE", sw * 0.5f, ui->shop_close.y + 11.0f * uis + sh_dy2, 18.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+            push_text(&batch_world, as, "CLOSE", sw * 0.5f, ui->shop_close.y + 11.0f * uis + sh_dy2, 18.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
         }
 #ifdef MUGFX_DIAGNOSTICS
         if (!w->tut_open && !w->shop_open) {
         push_text(&batch_world, as, "DEBUG BUILD", 74.0f * uis + 59.0f * uis, ui->safe_top + 70.0f * uis, 11.5f * uis, 0, 1.0f, 0.86f, 0.44f, 0.95f, false);
         push_sdf_box(&batch_world, (Rect){ 74.0f * uis, ui->safe_top + 64.0f * uis, 118.0f * uis, 24.0f * uis },
-                     11.0f * uis, 1.2f * uis, 0.15f, 0.11f, 0.22f, 0.72f, 0.99f, 0.78f, 0.30f);
+                     11.0f * uis, 1.2f * uis, UI_DARK_RGB, 0.72f, UI_GOLD_RGB);
         }
 #endif
     } else if (!mui_owns && w->mode == MODE_PAUSED) {
         push_text(&batch_world, as, "PAUSED", sw * 0.5f, sh * 0.22f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
-        push_text(&batch_world, as, "RESUME", sw * 0.5f, ui->btn_resume.y + 12.0f * uis, 20.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        push_text(&batch_world, as, "RESUME", sw * 0.5f, ui->btn_resume.y + 12.0f * uis, 20.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
         push_text(&batch_world, as, "RESTART", sw * 0.5f, ui->btn_restart.y + 13.0f * uis, 18.0f * uis, 0, 0.95f, 0.94f, 0.98f, 0.95f, false);
         push_text(&batch_world, as, save_muted(&w->save) ? "SOUND: OFF" : "SOUND: ON",
                   sw * 0.5f, ui->btn_sound_modal.y + 13.0f * uis, 18.0f * uis, 0, 0.90f, 0.89f, 0.96f, 0.90f, false);
@@ -7694,13 +7834,13 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         push_text(&batch_world, as, "MENU", sw * 0.5f, ui->btn_menu.y + 13.0f * uis, 18.0f * uis, 0, 0.92f, 0.90f, 0.95f, 1.0f, false);
     } else if (!mui_owns && w->mode == MODE_GAMEOVER) {
         push_text(&batch_world, as, "GAME OVER", sw * 0.5f, sh * 0.195f, 34.0f * uis, 0, 1.0f, 0.97f, 0.92f, 1.0f, true);
-        if (w->is_new_best) push_text(&batch_world, as, "NEW HIGH SCORE", sw * 0.5f, sh * 0.260f, 13.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        if (w->is_new_best) push_text(&batch_world, as, "NEW HIGH SCORE", sw * 0.5f, sh * 0.260f, 13.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
         snprintf(buf, sizeof buf, "%d", (int32_t)floorf(w->display_score + 0.5f));
         push_text(&batch_world, as, buf, sw * 0.5f, sh * 0.31f, 62.0f * uis, 0, 0.99f, 0.78f, 0.32f, 1.0f, true);
         if (w->unlock_note[0] != '\0') {
             push_text(&batch_world, as, w->unlock_note, sw * 0.5f, sh * 0.392f, 13.5f * uis, 0, 1.0f, 0.86f, 0.42f, 1.0f, false);
         }
-        push_text(&batch_world, as, "PLAY AGAIN", ui->btn_replay.x + ui->btn_replay.w * 0.5f, ui->btn_replay.y + 18.0f * uis, 20.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+        push_text(&batch_world, as, "PLAY AGAIN", ui->btn_replay.x + ui->btn_replay.w * 0.5f, ui->btn_replay.y + 18.0f * uis, 20.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
         push_text(&batch_world, as, "MENU", ui->btn_menu_go.x + ui->btn_menu_go.w * 0.5f, ui->btn_menu_go.y + 18.0f * uis, 20.0f * uis, 0, 0.92f, 0.90f, 0.95f, 1.0f, false);
 
         if (w->save.count > 0u) {
@@ -7760,7 +7900,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                 char ipbuf[32];
                 mu_net_format_ipv4(info.ip, ipbuf, sizeof(ipbuf));
                 snprintf(buf, sizeof buf, "%s  ROOM %u", ipbuf, (unsigned)info.room_code);
-                push_text(&batch_world, as, buf, sw * 0.5f, ui->host_rows[hr].y + 9.0f * uis, 15.0f * uis, 0, 0.15f, 0.11f, 0.22f, 1.0f, false);
+                push_text(&batch_world, as, buf, sw * 0.5f, ui->host_rows[hr].y + 9.0f * uis, 15.0f * uis, 0, UI_DARK_RGB, 1.0f, false);
             }
             if (hc == 0u) {
                 push_text(&batch_world, as, "NO GAMES FOUND YET...", sw * 0.5f, ui->host_rows[0].y + 9.0f * uis, 14.0f * uis, 0, 0.88f, 0.86f, 0.95f, 0.85f, false);
