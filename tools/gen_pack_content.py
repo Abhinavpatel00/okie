@@ -647,6 +647,197 @@ def build_extra_platforms(svg_to_pil):
         ),
         0.5, 0.5,
     )
+
+    # ---------------------------------------------------------------
+    # Mushroom Hollow (theme 21): a bioluminescent twilight grove.
+    # Mossy ledges, distant cap silhouettes, a giant glowing landmark
+    # and small undergrowth decorations. All silhouettes are dark teal
+    # so the cream/emerald glow spots stay readable at small sizes.
+    # ---------------------------------------------------------------
+    sprites["plat_shroom_a"] = make_plat("msA", "#B4F5D0", "#58C995", "#24795E",
+        "#29464A", "#122428",
+        '<ellipse cx="44" cy="13" rx="13" ry="3" fill="#C8FFE4" opacity="0.35"/>'
+        '<path d="M40 14 Q40 7 44 7 Q48 7 48 14 Z" fill="#E8FFF2" stroke="#2B6B58" stroke-width="1.3"/>'
+        '<path d="M40 9 Q44 5 48 9 Q49 12 44 12 Q39 12 40 9 Z" fill="#9BFFD0"/>'
+        '<circle cx="44" cy="9" r="1.1" fill="#FFFFFF"/>'
+        '<path d="M122 13 Q122 8 126 8 Q130 8 130 13 Z" fill="#D8FFEA" opacity="0.9"/>'
+        '<circle cx="126" cy="9" r="1.1" fill="#FFFFFF" opacity="0.9"/>')
+    sprites["plat_shroom_b"] = make_plat("msB", "#C8FAD8", "#6FD8A6", "#2E8D6C",
+        "#2B4A4C", "#14292C",
+        '<path d="M24 13 Q24 7 28 7 Q32 7 32 13 Z" fill="#D8FFEA" opacity="0.85"/>'
+        '<path d="M78 14 Q78 6 84 6 Q90 6 90 14 Z" fill="#F0FFF5" stroke="#2B6B58" stroke-width="1.3"/>'
+        '<path d="M78 9 Q84 3 90 9 Q91 12 84 12 Q77 12 78 9 Z" fill="#A8FFD6"/>'
+        '<circle cx="84" cy="9" r="1.2" fill="#FFFFFF"/>'
+        '<path d="M132 13 Q132 9 136 9 Q140 9 140 13 Z" fill="#D8FFEA" opacity="0.8"/>')
+
+    sprites["bg_shroom_far"] = (
+        svg_to_pil(
+            f"""<defs>
+            <linearGradient id="msFarG" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#264A41" stop-opacity="0"/>
+                <stop offset="38%" stop-color="#18342F" stop-opacity="0.72"/>
+                <stop offset="100%" stop-color="#081719" stop-opacity="0.96"/></linearGradient>
+            <radialGradient id="msFarGlow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#8CFFD4" stop-opacity="0.30"/>
+                <stop offset="55%" stop-color="#3ABF94" stop-opacity="0.08"/>
+                <stop offset="100%" stop-color="#2A9B7C" stop-opacity="0"/></radialGradient>
+            </defs>
+            <ellipse cx="166" cy="78" rx="104" ry="58" fill="url(#msFarGlow)"/>
+            <!-- distant caps and stems -->
+            <path d="M6 126 Q38 84 74 126 Q72 138 38 140 Q10 138 6 126 Z" fill="url(#msFarG)"/>
+            <path d="M34 140 Q32 114 38 102 L46 102 Q52 116 50 140 Z" fill="#0A1E1F"/>
+            <path d="M68 154 Q68 118 74 102 L82 102 Q88 120 88 154 Z" fill="#091B1C"/>
+            <path d="M44 106 Q76 62 112 106 Q110 120 78 122 Q48 120 44 106 Z" fill="url(#msFarG)"/>
+            <path d="M106 154 Q106 116 112 98 L120 98 Q126 118 126 154 Z" fill="#0A1C1D"/>
+            <path d="M92 102 Q126 58 162 102 Q160 116 126 118 Q96 116 92 102 Z" fill="url(#msFarG)"/>
+            <path d="M158 156 Q158 120 164 104 L172 104 Q178 122 178 156 Z" fill="#091A1B"/>
+            <path d="M150 108 Q184 66 218 108 Q216 122 184 124 Q154 122 150 108 Z" fill="url(#msFarG)"/>
+            <path d="M210 152 Q210 112 216 94 L224 94 Q230 114 230 152 Z" fill="#091A1B"/>
+            <path d="M198 98 Q234 48 272 98 Q270 114 234 116 Q202 114 198 98 Z" fill="url(#msFarG)"/>
+            <path d="M252 154 Q252 118 258 102 L266 102 Q272 120 272 154 Z" fill="#0A1C1D"/>
+            <path d="M240 106 Q276 66 312 106 Q310 120 276 122 Q244 120 240 106 Z" fill="url(#msFarG)"/>
+            <!-- undergrowth and hanging fronds -->
+            <path d="M0 190 L0 162 Q40 150 78 160 Q120 172 164 158 Q208 146 250 160 Q286 170 320 156 L320 190 Z" fill="#071516" opacity="0.95"/>
+            <path d="M18 164 C24 146 34 140 44 142" fill="none" stroke="#0C2420" stroke-width="3" stroke-linecap="round"/>
+            <path d="M154 168 C146 150 136 144 126 148" fill="none" stroke="#0C2420" stroke-width="3" stroke-linecap="round"/>
+            <path d="M226 164 C232 148 242 142 252 146" fill="none" stroke="#0C2420" stroke-width="3" stroke-linecap="round"/>
+            <!-- glowing spores between the caps -->
+            <circle cx="54" cy="112" r="2.4" fill="#B8FFD8" opacity="0.55"/>
+            <circle cx="102" cy="92" r="1.8" fill="#DFFFEC" opacity="0.45"/>
+            <circle cx="176" cy="86" r="2.2" fill="#9BFFD0" opacity="0.45"/>
+            <circle cx="252" cy="76" r="2.6" fill="#DFFFEC" opacity="0.55"/>
+            <circle cx="292" cy="108" r="1.8" fill="#B8FFD8" opacity="0.40"/>
+            """,
+            320, 190,
+        ),
+        0.5, 1.0,
+    )
+
+    sprites["bg_shroom_hero"] = (
+        svg_to_pil(
+            f"""<defs>
+            <linearGradient id="msHeroCap" x1="0%" y1="0%" x2="0%" y2="100%">
+                <stop offset="0%" stop-color="#A2FFDB"/>
+                <stop offset="36%" stop-color="#4BCBA4"/>
+                <stop offset="76%" stop-color="#1C7768"/>
+                <stop offset="100%" stop-color="#0C3B3A"/></linearGradient>
+            <linearGradient id="msHeroStem" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#F2FFF6"/>
+                <stop offset="42%" stop-color="#D2F0DC"/>
+                <stop offset="100%" stop-color="#6FAE9A"/></linearGradient>
+            <radialGradient id="msHeroGlow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#B8FFE0" stop-opacity="0.50"/>
+                <stop offset="55%" stop-color="#4FD6A8" stop-opacity="0.16"/>
+                <stop offset="100%" stop-color="#2AA98A" stop-opacity="0"/></radialGradient>
+            </defs>
+            <ellipse cx="110" cy="126" rx="108" ry="98" fill="url(#msHeroGlow)"/>
+            <!-- stem -->
+            <path d="M86 288 C80 246 84 204 98 174 L126 174 C140 206 142 250 134 288 Z"
+                  fill="url(#msHeroStem)" stroke="#12302C" stroke-width="3.4" stroke-linejoin="round"/>
+            <path d="M104 180 C100 216 100 252 104 284" fill="none" stroke="#FFFFFF"
+                  stroke-width="2.2" opacity="0.35" stroke-linecap="round"/>
+            <!-- cap -->
+            <path d="M12 138 C16 74 66 34 110 34 C154 34 204 74 208 138
+                     C202 160 166 174 110 174 C54 174 18 160 12 138 Z"
+                  fill="url(#msHeroCap)" stroke="#0B2423" stroke-width="4" stroke-linejoin="round"/>
+            <path d="M26 136 Q110 166 194 136" fill="none" stroke="#D8FFEA"
+                  stroke-width="3" opacity="0.55" stroke-linecap="round"/>
+            <!-- luminous spots -->
+            <ellipse cx="62" cy="92" rx="14" ry="8" fill="#DFFFEC" opacity="0.34" transform="rotate(-14 62 92)"/>
+            <ellipse cx="110" cy="76" rx="18" ry="9" fill="#DFFFEC" opacity="0.28"/>
+            <ellipse cx="158" cy="94" rx="12" ry="7" fill="#DFFFEC" opacity="0.32" transform="rotate(12 158 94)"/>
+            <ellipse cx="88" cy="116" rx="8" ry="5" fill="#DFFFEC" opacity="0.26"/>
+            <ellipse cx="138" cy="116" rx="10" ry="5.5" fill="#DFFFEC" opacity="0.24"/>
+            <!-- gills under the rim -->
+            <path d="M42 150 Q110 184 178 150" fill="none" stroke="#E8FFF2"
+                  stroke-width="2.6" opacity="0.62" stroke-linecap="round"/>
+            <path d="M58 156 Q110 182 162 156" fill="none" stroke="#C8F5D8"
+                  stroke-width="2.0" opacity="0.40" stroke-linecap="round"/>
+            <!-- hanging vines and roots -->
+            <path d="M46 168 C42 192 48 206 44 226" fill="none" stroke="#2C8F78"
+                  stroke-width="2.2" opacity="0.8" stroke-linecap="round"/>
+            <path d="M174 166 C178 186 172 200 176 218" fill="none" stroke="#2C8F78"
+                  stroke-width="2.0" opacity="0.7" stroke-linecap="round"/>
+            <path d="M92 288 C88 270 84 258 76 250" fill="none" stroke="#1C5C50"
+                  stroke-width="2.4" opacity="0.65" stroke-linecap="round"/>
+            <path d="M128 288 C132 268 138 258 146 250" fill="none" stroke="#1C5C50"
+                  stroke-width="2.4" opacity="0.65" stroke-linecap="round"/>
+            <!-- little mushrooms at the base -->
+            <path d="M52 288 C50 276 53 268 58 264 L64 264 C69 270 70 278 68 288 Z"
+                  fill="#D8FFEA" stroke="#173A34" stroke-width="1.8"/>
+            <path d="M40 266 Q58 250 76 266 Q74 274 58 276 Q42 274 40 266 Z"
+                  fill="#6FE3B4" stroke="#173A34" stroke-width="1.8"/>
+            <circle cx="58" cy="262" r="2.0" fill="#FFFFFF" opacity="0.9"/>
+            <path d="M158 288 C156 278 159 272 164 268 L169 268 C173 274 174 280 172 288 Z"
+                  fill="#C8F5D8" stroke="#173A34" stroke-width="1.6"/>
+            <path d="M148 270 Q164 256 180 270 Q178 276 164 278 Q150 276 148 270 Z"
+                  fill="#8CE8C0" stroke="#173A34" stroke-width="1.6"/>
+            <circle cx="164" cy="266" r="1.7" fill="#FFFFFF" opacity="0.8"/>
+            """,
+            220, 290,
+        ),
+        0.5, 1.0,
+    )
+
+    sprites["deco_shroom"] = (
+        svg_to_pil(
+            f"""<defs>
+            <radialGradient id="dsG" cx="50%" cy="52%" r="50%">
+                <stop offset="0%" stop-color="#C8FFE4" stop-opacity="0.55"/>
+                <stop offset="60%" stop-color="#5BE6B8" stop-opacity="0.14"/>
+                <stop offset="100%" stop-color="#2AA98A" stop-opacity="0"/></radialGradient>
+            </defs>
+            <ellipse cx="29" cy="51" rx="25" ry="4.5" fill="#061514" opacity="0.24"/>
+            <circle cx="28" cy="27" r="16" fill="url(#dsG)"/>
+            <path d="M23 50 C21 40 23 32 27 28 L32 28 C36 32 38 40 36 50 Z"
+                  fill="#D8FFEA" stroke="#173A34" stroke-width="1.5"/>
+            <path d="M13 30 Q27 15 41 30 Q39 36 27 38 Q15 36 13 30 Z"
+                  fill="#6FE3B4" stroke="#173A34" stroke-width="1.6"/>
+            <path d="M16 29 Q27 20 39 29" fill="none" stroke="#D8FFEA"
+                  stroke-width="1.4" opacity="0.75" stroke-linecap="round"/>
+            <circle cx="24" cy="26" r="1.4" fill="#FFFFFF"/>
+            <circle cx="32" cy="25" r="1.0" fill="#DFFFEC"/>
+            <!-- second, smaller cap -->
+            <path d="M41 50 C40 44 42 39 45 36 L48 36 C50 39 51 44 50 50 Z"
+                  fill="#C8F5D8" stroke="#173A34" stroke-width="1.4"/>
+            <path d="M36 37 Q45 29 54 37 Q53 41 45 42 Q38 41 36 37 Z"
+                  fill="#8CE8C0" stroke="#173A34" stroke-width="1.4"/>
+            <circle cx="45" cy="35" r="1.1" fill="#FFFFFF" opacity="0.9"/>
+            <!-- fern at the base -->
+            <path d="M7 50 C9 39 13 32 19 27" fill="none" stroke="#2C7A62"
+                  stroke-width="2.0" stroke-linecap="round"/>
+            <path d="M13 39 Q9 35 6 36 M16 34 Q13 29 10 28 M18 30 Q18 24 15 22"
+                  fill="none" stroke="#2C7A62" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="19" cy="27" r="1.6" fill="#B8FFD8" opacity="0.8"/>
+            """,
+            58, 54,
+        ),
+        0.5, 1.0,
+    )
+
+    sprites["deco_fern"] = (
+        svg_to_pil(
+            f"""<ellipse cx="32" cy="44" rx="26" ry="3" fill="#061514" opacity="0.20"/>
+            <path d="M32 46 C30 30 24 18 12 10" fill="none" stroke="#2C7A62"
+                  stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M32 46 C34 28 42 18 54 12" fill="none" stroke="#3A9878"
+                  stroke-width="2.0" stroke-linecap="round"/>
+            <path d="M32 46 C28 32 18 24 8 22" fill="none" stroke="#2C7A62"
+                  stroke-width="2.0" stroke-linecap="round"/>
+            <path d="M32 46 C38 32 48 26 58 24" fill="none" stroke="#3A9878"
+                  stroke-width="2.0" stroke-linecap="round"/>
+            <path d="M25 30 Q20 25 16 27 M28 34 Q22 31 18 34 M38 32 Q43 27 48 29 M40 38 Q46 35 50 38"
+                  fill="none" stroke="#3A9878" stroke-width="1.5" stroke-linecap="round"/>
+            <path d="M21 20 Q17 16 14 18 M45 21 Q50 17 53 19" fill="none"
+                  stroke="#57B894" stroke-width="1.4" stroke-linecap="round"/>
+            <circle cx="12" cy="10" r="1.8" fill="#B8FFD8" opacity="0.80"/>
+            <circle cx="54" cy="12" r="1.7" fill="#DFFFEC" opacity="0.75"/>
+            <circle cx="8" cy="22" r="1.3" fill="#9BFFD0" opacity="0.65"/>
+           """,
+            64, 46,
+        ),
+        0.5, 1.0,
+    )
     return sprites
 
 

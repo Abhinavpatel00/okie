@@ -103,8 +103,9 @@
 #define MAX_BLOB_VERTS   1024u
 
 #define SAVE_MAGIC      0x424F5532u
-#define SEASON_COUNT    21
+#define SEASON_COUNT    22
 #define NIGHT_THEME     20
+#define MUSHROOM_THEME  21
 
 /* ============================================================
  * GPU ABI STRUCTS (matches shaders/bounce.slang)
@@ -254,6 +255,12 @@ typedef enum SpriteId {
     SPR_PLAT_COTTON_B,
     SPR_PLAT_NOCTURNE_A,
     SPR_PLAT_NOCTURNE_B,
+    SPR_PLAT_SHROOM_A,
+    SPR_PLAT_SHROOM_B,
+    SPR_BG_SHROOM_FAR,
+    SPR_BG_SHROOM_HERO,
+    SPR_DECO_SHROOM,
+    SPR_DECO_FERN,
     SPR_NIGHT_TOWER_A,
     SPR_NIGHT_TOWER_B,
     SPR_NIGHT_LAMP,
@@ -1396,6 +1403,12 @@ static bool load_assets(AndroidApp *app, Assets *as) {
         [SPR_PLAT_COTTON_B]    = "plat_cotton_b",
         [SPR_PLAT_NOCTURNE_A]  = "plat_nocturne_a",
         [SPR_PLAT_NOCTURNE_B]  = "plat_nocturne_b",
+        [SPR_PLAT_SHROOM_A]    = "plat_shroom_a",
+        [SPR_PLAT_SHROOM_B]    = "plat_shroom_b",
+        [SPR_BG_SHROOM_FAR]    = "bg_shroom_far",
+        [SPR_BG_SHROOM_HERO]   = "bg_shroom_hero",
+        [SPR_DECO_SHROOM]      = "deco_shroom",
+        [SPR_DECO_FERN]        = "deco_fern",
         [SPR_NIGHT_TOWER_A]    = "night_tower_a",
         [SPR_NIGHT_TOWER_B]    = "night_tower_b",
         [SPR_NIGHT_LAMP]       = "night_lamp",
@@ -1737,19 +1750,21 @@ static void spawn_float(GameWorld *w, float x, float y, const char *txt,
  * PROCEDURAL WORLD GENERATION (Guaranteed Winnable Main Path)
  * ============================================================ */
 
-/* 21 cohesive seasonal biomes (altitude metres):
+/* 22 cohesive seasonal biomes (altitude metres):
    0 Spring Blossom, 1 Summer Meadow, 2 Rainy Petrichor, 3 Tropical Monsoon,
    4 Sunlit Desert, 5 Sunflower Meadow, 6 Bamboo Mist, 7 Lavender Provence,
    8 Coral Sea-Glass, 9 Autumn Harvest, 10 Lantern Market, 11 Crystal Cavern,
    12 Candy Cloudland, 13 Winter Frost, 14 Volcanic Ember, 15 Starlight Shrine,
    16 Aurora Cosmos, 17 Candy World, 18 Underwater Bubbles, 19 Cotton Fluff,
-   20 Midnight Garden (38.5k..41k, then the whole set cycles every 2.5k). */
+   20 Midnight Garden (38.5k..41k), 21 Mushroom Hollow (opens the post-41k
+   cycle and is also selectable as the starting season), then the set cycles
+   every 2.5k from 41k. */
 #define CYCLE_START_M 41000.0f
 #define CYCLE_STEP_M  2500.0f
 static const float THEME_BOUNDS[SEASON_COUNT - 1] = {
     1200.0f, 2600.0f, 4200.0f, 5800.0f, 7500.0f, 9200.0f, 11000.0f, 12800.0f,
     14600.0f, 16500.0f, 18500.0f, 20500.0f, 22500.0f, 24500.0f, 26500.0f, 28500.0f,
-    31000.0f, 33500.0f, 36000.0f, 38500.0f
+    31000.0f, 33500.0f, 36000.0f, 38500.0f, 41000.0f
 };
 static const char *const THEME_NAMES[SEASON_COUNT] = {
     "SPRING BLOSSOM", "SUMMER MEADOW", "RAINY PETRICHOR", "TROPICAL MONSOON",
@@ -1757,7 +1772,7 @@ static const char *const THEME_NAMES[SEASON_COUNT] = {
     "CORAL SEA-GLASS", "AUTUMN HARVEST", "LANTERN MARKET", "CRYSTAL CAVERN",
     "CANDY CLOUDLAND", "WINTER FROST", "VOLCANIC EMBER", "STARLIGHT SHRINE",
     "AURORA COSMOS", "CANDY WORLD", "UNDERWATER BUBBLES", "COTTON FLUFF",
-    "MIDNIGHT GARDEN",
+    "MIDNIGHT GARDEN", "MUSHROOM HOLLOW",
 };
 #ifdef MUGFX_DIAGNOSTICS
 /* Developer shortcut: `setprop debug.bounce.theme 20` (relaunch the app) pins a
@@ -1780,7 +1795,10 @@ static int theme_at_m(float alt_m) {
 #endif
     int t;
     if (alt_m >= CYCLE_START_M) {
-        t = (int)((alt_m - CYCLE_START_M) / CYCLE_STEP_M) % SEASON_COUNT;
+        /* The appended Mushroom Hollow opens each post-41k cycle, then the
+           rest of the set repeats. This keeps the new biome reachable during
+           a normal climb instead of only at the far end of the cycle. */
+        t = ((int)((alt_m - CYCLE_START_M) / CYCLE_STEP_M) + (SEASON_COUNT - 1)) % SEASON_COUNT;
     } else {
         t = 0;
         while (t < SEASON_COUNT - 1 && alt_m >= THEME_BOUNDS[t]) t++;
@@ -1883,9 +1901,11 @@ static void spawn_next_platform(GameWorld *w) {
             } else if (season == 2 && rng_f(w) < 0.08f) {
                 variant = 46; /* Rare rainbow bridge in Rainy Petrichor */
             } else {
-                int base_v = (season >= NIGHT_THEME) ? 56
-                           : (season >= 17) ? (48 + (season - 17) * 2)
-                           : (10 + season * 2);
+                int base_v;
+                if (season == MUSHROOM_THEME) base_v = 58;
+                else if (season >= NIGHT_THEME) base_v = 56;
+                else if (season >= 17) base_v = 48 + (season - 17) * 2;
+                else base_v = 10 + season * 2;
                 variant = base_v + (rng_f(w) < 0.40f ? 1 : 0);
             }
         }
@@ -3059,6 +3079,8 @@ static void step_sim_fixed(GameWorld *w, AudioSys *au, struct android_app *nativ
             case 20: /* Midnight Garden: fireflies are drawn as their own glowing
                         sprites below, so no star-shaped ambient motes here. */
                 break;
+            case 21: ar = 0.62f; ag = 1.00f; ab = 0.82f; vy0 = -24.0f;
+                     cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* Mushroom spores */
             default:ar = 0.84f; ag = 0.92f; ab = 1.00f; vy0 = -28.0f; cols = KIN_COLS(&w->sparks, CAP_SPARKS); break; /* Shrine/Cosmos */
         }
         bool from_top = (vy0 > 0.0f);
@@ -4271,6 +4293,7 @@ static const SeasonPal THEME_PALS[SEASON_COUNT] = {
     /* 18 Underwtr  */ { {0.04f,0.26f,0.48f}, {0.10f,0.52f,0.72f}, {0.34f,0.82f,0.88f}, {0.72f,0.96f,1.00f}, {0.08f,0.38f,0.54f}, {0.05f,0.28f,0.42f}, 420.0f, 0.10f, 0.55f, {0.0f, 0.0f, 0.0f, 0.45f} },
     /* 19 CottonFlf */ { {0.62f,0.76f,0.96f}, {0.90f,0.88f,0.98f}, {1.00f,0.95f,0.96f}, {1.00f,1.00f,1.00f}, {0.82f,0.84f,0.95f}, {0.72f,0.74f,0.89f}, 160.0f, 0.04f, 0.00f, {0.3f, 0.0f, 0.0f, 0.0f} },
     /* 20 Nocturne  */ { {0.006f,0.009f,0.032f}, {0.016f,0.030f,0.082f}, {0.034f,0.060f,0.132f}, {0.150f,0.200f,0.350f}, {0.030f,0.050f,0.108f}, {0.010f,0.018f,0.052f}, 1520.0f, 1.00f, 0.16f, {0.0f, 0.0f, 0.0f, 0.0f} },
+    /* 21 Mushroom  */ { {0.045f,0.075f,0.130f}, {0.095f,0.175f,0.205f}, {0.32f,0.45f,0.39f}, {0.56f,0.68f,0.60f}, {0.10f,0.22f,0.20f}, {0.045f,0.12f,0.115f}, 760.0f, 0.38f, 0.12f, {0.0f, 0.0f, 0.0f, 0.0f} },
 };
 
 static void eval_sky_palette(float alt_m, FrameData *fd) {
@@ -4287,7 +4310,10 @@ static void eval_sky_palette(float alt_m, FrameData *fd) {
     float local = alt_m - band_start;
     float bt = (alt_m < 400.0f) ? 1.0f : clampf(local / 450.0f, 0.0f, 1.0f);
     bt = bt * bt * (3.0f - 2.0f * bt);
-    int prev_theme = (theme == 0 && alt_m < 36000.0f) ? 0 : (theme == 0 ? SEASON_COUNT - 1 : theme - 1);
+    int base_t = (theme - g_start_season + SEASON_COUNT) % SEASON_COUNT;
+    int prev_theme = (alt_m < CYCLE_START_M && base_t == 0)
+                   ? theme
+                   : (theme + SEASON_COUNT - 1) % SEASON_COUNT;
     const SeasonPal *pp = &THEME_PALS[prev_theme];
     const SeasonPal *cp = &THEME_PALS[theme];
 #ifdef MUGFX_DIAGNOSTICS
@@ -6373,12 +6399,18 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
     const mu_sprite_rect *sp_portal      = spr_rect(as, SPR_PORTAL);
     const mu_sprite_rect *sp_gust        = spr_rect(as, SPR_GUST);
     const mu_sprite_rect *sp_moon        = spr_rect(as, SPR_MOON);
+    const mu_sprite_rect *sp_shroom_a    = spr_rect(as, SPR_PLAT_SHROOM_A);
+    const mu_sprite_rect *sp_shroom_b    = spr_rect(as, SPR_PLAT_SHROOM_B);
+    const mu_sprite_rect *sp_bg_far      = spr_rect(as, SPR_BG_SHROOM_FAR);
+    const mu_sprite_rect *sp_bg_hero     = spr_rect(as, SPR_BG_SHROOM_HERO);
+    const mu_sprite_rect *sp_deco_shroom = spr_rect(as, SPR_DECO_SHROOM);
+    const mu_sprite_rect *sp_deco_fern   = spr_rect(as, SPR_DECO_FERN);
 
     // 1. Homogeneous Platform Tables
     bool wrap_on = save_wrap(&w->save);
     PlatCols sc = cols_solid(&w->solid);
     uint32_t solid_lim = (w->mode == MODE_START) ? MU_MIN(1u, w->solid.count) : w->solid.count;
-    const mu_sprite_rect *solid_sp[58] = {
+    const mu_sprite_rect *solid_sp[60] = {
         [0]  = sp_solid_a,    [1]  = sp_solid_b,
         [2]  = sp_snow,       [3]  = sp_frost,      [4]  = sp_phase,      [5]  = sp_crystal,
         [6]  = sp_solid_a,    [7]  = sp_solid_a,    [8]  = sp_solid_a,    [9]  = sp_solid_a,
@@ -6405,7 +6437,38 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         [52] = sp_cotton_a,   [53] = sp_cotton_b,
         [54] = sp_solid_a,    [55] = sp_solid_a,
         [56] = sp_noct_a,     [57] = sp_noct_b,
+        [58] = sp_shroom_a,   [59] = sp_shroom_b,
     };
+    /* Mushroom Hollow: a slow parallax grove behind the climb. The far
+       strip repeats gently; a giant landmark every 780px gives the biome a
+       readable silhouette without a wall of overdraw. */
+    int bg_theme = theme_at_m(fmaxf(0.0f, -rcam_y * 0.1f));
+    if (bg_theme == MUSHROOM_THEME) {
+        const float far_gap = 280.0f;
+        float far_start = fmodf(-0.18f * rcam_y, far_gap);
+        if (far_start < 0.0f) far_start += far_gap;
+        for (int k = -1; k <= 2; k++) {
+            float sy = far_start + (float)k * far_gap;
+            push_sprite(&batch_world, sp_bg_far,
+                        LOGICAL_W * 0.5f, rcam_y + sy,
+                        LOGICAL_W * 1.02f, 280.0f,
+                        1.0f, 1.0f, 1.0f, 0.58f, 0.0f);
+        }
+        const float hero_gap = 780.0f;
+        float hero_start = fmodf(-0.34f * rcam_y + 90.0f, hero_gap);
+        if (hero_start < 0.0f) hero_start += hero_gap;
+        for (int k = -1; k <= 1; k++) {
+            float sy = hero_start + (float)k * hero_gap;
+            /* Frame the center lane: landmarks alternate left/right so the
+               menu hero and the climb path stay clear. */
+            float hx = LOGICAL_W * ((k & 1) ? 0.78f : 0.22f);
+            push_sprite(&batch_world, sp_bg_hero,
+                        hx, rcam_y + sy,
+                        170.0f, 225.0f,
+                        1.0f, 1.0f, 1.0f, 0.86f, 0.0f);
+        }
+    }
+
     /* Midnight skyline: dark lantern towers sit behind every platform and
        scroll with the world, so the night biome reads as a place you climb
        through rather than a tinted skybox. */
@@ -6427,7 +6490,7 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
         float py = w->solid.y[i] + w->solid.dip[i];
         float flex = clampf(w->solid.dip[i] * 0.0065f, -0.05f, 0.09f);
         float alpha = 1.0f;
-        const mu_sprite_rect *ssp = solid_sp[w->solid.variant[i] < 58u ? w->solid.variant[i] : 0u];
+        const mu_sprite_rect *ssp = solid_sp[w->solid.variant[i] < 60u ? w->solid.variant[i] : 0u];
         if (w->solid.variant[i] == 4u) {
             if (w->solid.phase[i] >= 1.6f * ph_scale_d) { /* shimmer telegraph */
                 alpha = 0.45f + 0.30f * sinf(w->time * 26.0f);
@@ -6438,6 +6501,17 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
                         w->solid.x[i] + w->solid.w[i] * 0.5f, py,
                         (w->solid.w[i] + 14.0f) * (1.0f + flex), 34.0f * (1.0f - flex * 0.7f),
                         w->solid.tilt[i], 1, 1, 1, alpha, w->solid.hit_flash[i] * 0.55f);
+        if (w->solid.variant[i] == 58u || w->solid.variant[i] == 59u) {
+            int hsh = (int)(w->solid.x[i] * 0.37f) ^ (int)(w->solid.y[i] * 0.17f);
+            if (hsh & 1) {
+                float dx = ((hsh & 2) ? 0.24f : 0.76f) * w->solid.w[i];
+                bool cap = (hsh & 4) != 0;
+                push_sprite(&batch_world, cap ? sp_deco_shroom : sp_deco_fern,
+                            w->solid.x[i] + dx, py + 1.0f,
+                            cap ? 28.0f : 31.0f, cap ? 26.0f : 22.0f,
+                            1.0f, 1.0f, 1.0f, alpha * 0.92f, 0.0f);
+            }
+        }
     }
     if (w->mode != MODE_START) {
         PlatCols mc = cols_moving(&w->moving);
@@ -6961,6 +7035,8 @@ static void draw_frame(AndroidApp *app, GpuRes *res, GameWorld *w, const UiLayou
             case 19: pr = 1.00f; pg = 0.96f; pb = 1.00f; fvis = 0.80f; break; /* Cotton wisps */
             case NIGHT_THEME:
                      pr = 0.80f; pg = 0.90f; pb = 1.00f; fvis = 1.00f; break; /* Moon petals */
+            case MUSHROOM_THEME:
+                     pr = 0.58f; pg = 1.00f; pb = 0.82f; fvis = 0.55f; break; /* Spores */
             default: fvis = 0.0f; break;
         }
         if (fvis > 0.01f && petals_on) {
